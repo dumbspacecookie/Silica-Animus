@@ -276,16 +276,18 @@ name → new module/name). Modules covered in a section above are not repeated.
 | `em_oww_assets.py` | Wake word asset plan. Pure; transports `em_oww_sync`, wizard |
 | `em_shadow.py` | Device crossings vs controller detections |
 | `em_listen.py` | `resolve` — the only source for privacy statements; `SessionRouter` |
+| `em_opus.py` | Turn audio sent as Opus (`0x09`) back to the raw frame it stands for, at the socket |
 | `em_config_sections.py` | Section scoping, `STATE_KEYS`, `FLEET_KEYS` |
 | `em_recordings.py` | Utterance WAVs; ownership-checked `resolve` |
 | `em_turnclock.py` | **No-speech measured from the first real audio frame**, not turn start; `FIRST_AUDIO_GRACE` |
-| `em_speechgate.py` | Holds turn audio until Silero hears speech; all triggers and modes; fails open |
+| `em_speechgate.py` | Holds turn audio until Silero hears speech; all triggers and modes; fails open. Scored the sensitive way only when the Echo was silent (`Device.speech_scoring`): it passes whispers, and music residue; the first `WAKE_TAIL_FRAMES` of an Echo-opened session are held but cannot open it, and the next few need `TAIL_THRESHOLD` |
 | `em_wakelevel.py` | Wake level; same definition as `device/internal/client/wakelevel.go`, shared vector |
 | `em_endpoints.py` | `controller.json`; fleet sync removes only `managed_by` files, the wizard any |
 | `em_wifi.py` | SSID/PSK rules mirroring `ssid.go` and `_ssidProblem`/`_pskProblem` |
 | `em_tcp.py` | Thin-stream TCP, `TCP_INFO` loss, Link grade |
 | `em_health.py` | eMMC wear, boot reason (v28). MediaTek reboots through the watchdog, so a watchdog reason with a clean saved kernel log is a clean restart (`device_boots.prev_clean`, v33); a log never read stays a warning |
 | `em_dbwriter.py` | **No coroutine calls `db.*`** (`tests/test_db_off_loop.py`): `submit` writes, `run_in_executor` reads |
+| `em_shellplane.py` | Whose shell connection the Echo just opened (`route`): the terminal's only when the pending request IS its own future, never because a terminal entry exists (a transfer beside one was proxied to it and failed with `'NoneType' object has no attribute 'send'`, field 2026-10-13). A transfer refuses while a terminal is open; a terminal whose Echo never dials gives up after `TERMINAL_DIAL_TIMEOUT_S` (`tests/test_shell_terminal.py`) |
 | `em_tasks.py` | **No discarded `create_task`; `Event.wait()` tasks torn down in a `finally`** (`tests/test_tasks.py`) |
 | `em_output_mute.py` | HA mute = volume 0 + remembered level; 0 never persisted as `startupVolume` |
 | `em_ble_proxy.py` | BLE proxy device per Echo; `reconcile()` idempotent, per-device lock, logs never raises. **Connections never on a plaintext port**: `key is not None` alone decides encryption, `em_ble_gatt` handlers and ACTIVE_CONNECTIONS (`tests/test_ble_proxy_rules.py`); key only via one admin GET |
@@ -408,7 +410,15 @@ system`/`Power down`; marker after a complete read; SSIDs dropped.
   sequential, each step caught alone, debounced 15 min with the stamp claimed
   first and given back on an unfinished run (`_after_failure`, `RETRY_S`);
   probes carry `em_shell.OK_MARK`. **Every device carries the full wake word
-  asset set; the reconcile never changes the mode** (AST tests).
+  asset set; the reconcile never changes the mode** (AST tests). **The Echo's
+  `degraded` report naming a wake word file overrides the debounce**
+  (`em_reconcile.on_degraded`, `is_asset_fault`; left to an on_connect in
+  flight, one per `RETRY_S`), and a repair delivering a `SCORER_NAMES` file
+  is followed by the config — the Echo retries a failed scorer only on a push
+  (#1355).
+- **Every verified rename is flushed** (`em_shell.FLUSH`, before and after
+  the `mv`): md5 reads the page cache, and a reboot inside writeback left a
+  new libonnxruntime.so at 0 bytes (#1355). Always exits 0.
 
 ## emOS update (`em_emos_update.py`, #573)
 

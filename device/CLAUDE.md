@@ -20,14 +20,15 @@ cd device && docker build -t echomuse-compiler compiler/
 go test ./...                                     # host, pure-Go logic only
 ```
 
-- **GoTinyAlsa stays on the fork** until upstream has its playback fix
-  (WriteFrames blocks signals around `pcm_write`, #707) — else a
-  signal-interrupted write silently drops the rest of the buffer (clicks).
-  It also carries `GetAudioStreamChunked` (fork #4, #1139). **Merge fork PRs
+- **GoTinyAlsa stays on the fork** for `GetAudioStreamChunked` (fork #4,
+  #1139), which upstream does not have. Any other base must block signals
+  around `pcm_write` in WriteFrames (#711; upstream since 2026-10-03), else a
+  signal-interrupted write silently drops the rest of the buffer (clicks). **Merge fork PRs
   with a merge commit, never squash**: the pinned commit must stay reachable
   from the fork's master.
-- **The compiler base (`compiler/Dockerfile`, Go 1.24.0, NDK 21.4.7075529) is
-  pinned by DIGEST and must stay so**: `release.yml` rebuilds it on every tag,
+- **The compiler base (`compiler/Dockerfile`, NDK 21.4.7075529) is pinned by
+  DIGEST and must stay so**; its Go is swapped for 1.27.5 by checksum (the
+  base's own is 1.24.0): `release.yml` rebuilds it on every tag,
   and a drifted compiler shows first as a binary the hardware refuses to run,
   unrecoverable from the dashboard. **Moving the pin needs a real device in the
   loop** — CI never exercises this image.
@@ -47,9 +48,12 @@ ALSA write (ducking: `controller/CLAUDE.md` → "Ducking"). Each mic buffer:
 raw frame (the board's MicArray: biscuit 9ch S24_3LE, Dot 3 4ch S32_LE) → beamformer (a mic selector) + fixed mic gain (micGainDb, applied to 24-bit samples) → mono S16_LE → [AEC] → [AGC] → [VAD gate] → /data WebSocket
 ```
 
-- **Batches are 160ms (2560 samples)**, not 32ms periods: `GetAudioStream`
-  reads the whole ALSA buffer (512 × 5). Anything assuming 512-sample buffers
-  must handle multiples (see `aec.Process`).
+- **Batches are 160ms (2560 samples)**, read a 512-frame period at a time
+  (`GetAudioStreamChunked`) and only once the ring holds `AvailMin` (two
+  periods): the reader stays a period BEHIND the hardware pointer (#1238).
+  Reading at the pointer returned audio the DMA had not yet written, with no
+  error. Anything assuming 512-sample buffers must handle multiples (see
+  `aec.Process`).
 - **The always-on wake stream (`mic_start` without `lock_mic`) is ungated and
   AGC-free**, sent continuously in 80ms frames. VAD gate and AGC apply only to
   `lock_mic` turns, with a fresh `ResetAGC()` per stream.
@@ -61,6 +65,9 @@ raw frame (the board's MicArray: biscuit 9ch S24_3LE, Dot 3 4ch S32_LE) → beam
   reopened (Wil, 2026-10-14), judged on wake word and commands at normal voice
   in household noise; only noisy-room captures can rank beams, and until they
   do the selector stays.
+  The ring's pointer is separate (`pointer.go`): arrival times over the 3.5s
+  before the lock, less the room before the wake. Boards with a measured
+  `RadiusMm` only (biscuit); no pointer over playback or on a button turn.
 - **AEC** (`internal/aec/`, vendored SpeexDSP-1.2.1), whole mic path incl. the
   wake stream; **on by default** (`aecEnabled`, since #144, 2026-08-13: barge-in needs it).
   - **Its FFT is pffft** (`src/pffft/`, byte-identical by `vendor.sh`,
@@ -103,13 +110,19 @@ raw frame (the board's MicArray: biscuit 9ch S24_3LE, Dot 3 4ch S32_LE) → beam
     sw` forces the software tap. **Test the lead against first principles,
     never the code's own derivation** (an inverted lead passed its own test).
   - **That loopback is read a period at a time** (`GetAudioStreamChunked`,
-    #1139): a whole-ring read is lapped by a late reader and MediaTek's memif
-    repeats stale audio with no error. The mic streams still read whole rings
-    (cost unmeasured).
+    #1139), 768-frame periods, `AvailMin` two periods behind the pointer
+    (#1238): a whole-ring or at-the-pointer read gets stale audio from
+    MediaTek's memif with no error. With both PCMs read this way, mics and
+    loopback share one clock (0 ppm) and the aligner should not move.
   - `[aec] far:` logs only while `aecEnabled`; read `mean` beside `rms`
     (`mean≈±rms` is a DC offset, not audio).
+- **Reply taps** (`client/taps.go`, #1240/#1241): while a reply plays,
+  `MicArray.ReplyTaps` other mics, spaced evenly from the last lock and never
+  the wake stream's own, each get a wake scorer at the barge bar; a crossing is
+  the stream's. Evenly, because the lock is not trustworthy (it wandered across
+  three directions for one still talker, 15LE 2026-11-20). Each costs a scorer.
 - **Barge-in** (controller `em_barge_watcher.barge_watcher`): device `speaker_flush` drains and
-  discards until EOS. `bargeInThreshold` (0.05–0.10) sits below `owwThreshold`
+  discards until EOS. `bargeInThreshold` (0.25 by default) sits below `owwThreshold`
   by design (echo depresses speech-over-TTS scores). **A barge must abort HA's
   run before starting the interrupting turn** (`controller/CLAUDE.md`).
 - **AGC** (`internal/processor/`): lock_mic only, release frozen in silence.
@@ -138,6 +151,50 @@ raw frame (the board's MicArray: biscuit 9ch S24_3LE, Dot 3 4ch S32_LE) → beam
   `outchain/testdata` — regenerate with `gen_vectors.py` after changing either.
   Stock's files and captures stay off the repo (Amazon's).
 
+## Building the listening layer: how we work (Wil, 2026-11-20)
+
+The capture fix (#1238) showed that a week of compensating stages was built
+on a fault two layers down. These rules carry that lesson up through cancel,
+beam, scoring and session. They bind new work in `internal/aec`, `echoref`,
+`beamformer`, `client` (data/taps), `wakeword` and `bindings/mic|speaker`.
+
+- **Measure at the source before building a compensator.** A timing,
+  drift or level symptom gets a reading at the layer that produces it
+  (hardware timestamps via `pcm_get_htimestamp`, the `[mic] clock` ledger,
+  raw capture) before any aligner, follower, governor or threshold is added
+  or tuned above it. A compensator needs a named cause it compensates for,
+  written beside it.
+- **One truth per signal.** One clock, one reference, one direction estimate;
+  a second estimate of the same thing is a bug report, not a feature.
+- **Every stage has an observable at its boundary** (skew, `att` dB, barge
+  window peak, scorer max, drops), cheap enough to stay on in release, and a
+  replay path (`tools/aec_replay`, raw tap) that runs the real code on a
+  recorded capture.
+- **A port or rewrite proves parity with the real implementation** on real
+  captures (native melspec vs ORT bit-identical; echonull vs numpy), not with
+  its own derivation.
+- **Judge listening by attempts on a fixed protocol**, never by catches or by
+  announcements cut. A result learnt and tested on one unit, room and talker
+  is labelled as such until it holds on a second.
+- **Do not depend on a stage that has not proven itself; design so it can be
+  wrong.** Today that is the beam lock: taps spread evenly instead of
+  trusting it, and nothing that gates privacy or a turn reads it.
+- **CPU is a budget per board, stated before the feature.** Any new scorer,
+  filter or stage is measured on the weakest board it targets (server % of a
+  core idle and during a reply, the fixed-announcement A/B), and the number
+  goes in the PR. Something running per channel or per scorer must share what
+  can be shared (ORT sessions now; features next).
+- **Stages, not branches.** The target shape is capture → cancel →
+  per-channel features → scorers → session, each its own type with its own
+  test seam. New work plugs in at a stage; it does not add another path
+  behind `pipeMu` in `client/data.go` or another hook in `cmd/server.go`,
+  both past the 1,500 lines the controller's size ratchet allows (no ratchet
+  covers Go yet).
+- **Bench code stays out of production paths**: `*_bench.go` behind a build
+  tag and a nil-by-default hook var (`ScorerTap`). A bench tree is one
+  experiment off current main; findings go to `docs/history` the day they
+  land, and a tree with no ledger row is deleted, not carried.
+
 ## Key Go packages
 
 | Package | Role |
@@ -155,8 +212,8 @@ raw frame (the board's MicArray: biscuit 9ch S24_3LE, Dot 3 4ch S32_LE) → beam
 | `internal/bindings/als/` | Ambient light by name, TSL2540 (i2c `als_lux`) or TSL2584 (IIO `illuminance0_input`) per batch, tried in order (`board.LightSensors`), never a loose `tsl` match. **Never read `calibrated_lux`** (kernel corruption; test-guarded); `illuminance0_input` only with an idme `alscal` `ams_0_0` baseline, else `unsafe`. Never `unbind` it (hangs). **Poll 5s, not 1s** (dark reads flood ram_console, the only crash log). `Lux()` is nil, never 0. `Report()` → `ambient_light_status`, whole bus enumerated before matching |
 | `internal/bindings/jack/` | `/sys/class/switch/h2w`, polled; `Watch` dispatches its STARTING state too (a boot has no edge) |
 | `internal/outchain/` | EQ → bass guard → limiter on the mix at the ALSA write, bit-exact to `testdata/gen_vectors.py`. Inactive until the ack carries `output_chain` (never runs twice). No `%` per sample: 32-bit ARM Go has no divide |
-| `internal/opus/` | libopus 1.5.2 decoder, vendored byte-identical by `vendor.sh` (sha256-pinned); one wrapper `.c` per source, NEON files `_arm.c`. Fixed point |
-| `internal/sendspin/` | Sendspin player (#89): pull scheduler (`SetMusicSource`), consulted only while `0x04` is empty. **Speaks aiosendspin 10.2.1's and 9.1.1's wire** (§6.4 of `docs/audio-states.md`); re-run `tools/sendspin_interop/run.sh` (both versions) before trusting an MA upgrade. Asks for stereo Opus, then mono FLAC, and decodes to mono; the Opus decoder is reset on `stream/clear` and closed with its stream. `internal/firewall` opens 8928 before `Start` and closes it on every stop (emOS drops inbound). `OutputClock` gates readings over 3ms off prediction |
+| `internal/opus/` | libopus 1.5.2, vendored byte-identical by `vendor.sh` (sha256-pinned); one wrapper `.c` per source, NEON files `_arm.c`. Fixed point. The encoder (`encoder.go`) is for turn audio, `internal/client/turnopus.go`; `turnscore.go` scores each frame before it, with `em_speechgate`'s two ways and constants |
+| `internal/sendspin/` | Sendspin player (#89): pull scheduler (`SetMusicSource`), consulted only while `0x04` is empty. **Sends only the spec's forms: MA 2.10.7+ (aiosendspin 10.x on); 9.1.1 unsupported since 2026-12-13** (§6.4 of `docs/audio-states.md`); `tools/sendspin_interop/run.sh` runs 14.0.0 and 10.2.1 by default as STRICT servers and fails on any "non-compliant client" — re-run it before trusting an MA upgrade. **The audio chunk header is always the spec's 13 bytes; never guess its length from the payload** (#1377: the old Opus guess read `send_ahead`'s top byte and broke every chunk sent ≥16.78s ahead; `scenario_opus_far_ahead` covers it). Asks for stereo Opus, then mono FLAC, and decodes to mono; the Opus decoder is reset on `stream/clear` and closed with its stream. `internal/firewall` opens 8928 before `Start` and closes it on every stop (emOS drops inbound). `OutputClock` gates readings over 3ms off prediction |
 | `internal/wifi/` | WiFi change with rollback; reload is `svc wifi disable/enable` ONLY. **SSIDs are 0–32 BYTES** (`ssid.go`): `ssid_hex`, byte compare, quoted or hex. Never in a shell command |
 | `internal/bluetooth/` | HCI passive scan over `/dev/stpbt` (Bluedroid `pm disable`d first, Android only); `emit.go` filters; the factory address is loaded every session (below) |
 | `internal/echoref/` | Aligns a loopback that is its own PCM with the mics (donut); `tools/echoref_replay` replays raw captures through it |
@@ -194,7 +251,7 @@ in `pkg/board/hardware.go`, found once by `board.Resolve`, opened via
 - **Donut** (4ch S32_LE, no centre mic): **`Loopback` (`DL1_AWB_Record`) must be
   open AND delivering before the mics open**, or the TAS2770 loses its clock
   until reboot; the binding waits for audio, retries 4s, and a stated loopback
-  the kernel lacks means NO mics. `MicMutes` = ADC_A, ADC_B. `RingLED0` 240
+  the kernel lacks means NO mics. `MicMutes` = ADC_A, ADC_B. `RingLED0` 225
   biscuit / 195 donut (`ringLEDFor`). idme `miccal` not applied. The loopback
   is the AEC reference once `echoref` locks. Bluetooth is `btmtksdio.ko`,
   loaded by emOS init after the WiFi modules; its `read()` returns 0 when
@@ -207,8 +264,8 @@ in `pkg/board/hardware.go`, found once by `board.Resolve`, opened via
 Spec: `docs/listening.md`. Under `owwOnDevice=on`, with a controller announcing
 `listen_session` and a scorer loaded, the device is `local`: **nothing is
 sent** until a crossing opens a `listen.Gate` session, which sends `0x07` frames
-from `listen.WakeLead` (260ms) before the crossing until `listen_close` or a
-device limit. `listen.Resolve` decides the state; `syncListenState` reports
+from where the wake word ended (`internal/wakeend`; `listen.WakeLead`, 260ms
+before the crossing, without templates) until `listen_close` or a device limit. `listen.Resolve` decides the state; `syncListenState` reports
 `listen_state` on every config push and connect.
 
 - **The limits are the device's**: no `listen_ack` in 3s, 30s max, mute,
@@ -216,8 +273,15 @@ device limit. `listen.Resolve` decides the state; `syncListenState` reports
 - **Missing scorer is `degraded`, never `stream`.** The button still works.
 - **One timestamp per frame**, given to both `PushBytesAt` and `Gate.Push`;
   crossings carry CAPTURE time.
-- **`WakeLead` is counted in FRAMES back from the crossing frame**, not time;
+- **The lead is counted in FRAMES back from the crossing frame**, not time;
   the pre-lead part of the first frame is silenced on a copy (shared buffer).
+- **Wake end (#1173)**: `wakeend.Finder.Lead` runs on the scorer goroutine
+  over `Gate.Recent` (a copy), outside the gate's lock, then `OpenLead`.
+  Templates are an ONNX `metadata_props` entry (`echomuse.wakeend.v1`, base64
+  `.wakeend`) in the classifier: the forge stamps its models, the controller
+  stamps stock ones (`em_wakeend`). Reloaded when the classifier file changes
+  (`shadow.Built`). Judge changes by Whisper's clean-start window, never by
+  distance to a marked end; `testdata/wakeend_ref.py` is the reference.
 - A crossing inside an open session is words — `Gate.Open` refuses.
 - **`mic_stop` ends only a lock_mic turn**, never local listening or a session
   (sessions end by id via `listen_close`). `mic_start` with lock_mic REPLACES
@@ -261,9 +325,13 @@ frames sent to the wire.
   measured in `enqueue`, and the first frame records NO gap.
 - **No WALL-CLOCK timestamps from the device**: ages, or the MONOTONIC clock.
 - **Thresholds must match**: `SetBargeThreshold` applies the lower bar while
-  `PcmSpeaker.VoiceAudible(wakeword.ScoreSpan)` (not `IsStreaming`), and never
-  raises it. `turns.wake_threshold` is the EFFECTIVE threshold; the rollup has
-  agreed / missed / **not_comparable**.
+  `PcmSpeaker.VoiceAudible(wakeword.ScoreSpan)` (not `IsStreaming`); over
+  music alone it never raises it. **During a reply (`SetReplyAudible`) with
+  `owwThreshold` at or under `bargeInThreshold`, a crossing is two consecutive
+  frames at `bargeInThreshold` with no one-frame rule** (`shadow.barsLocked`,
+  `em_barge.decide` the same; #1281): fewer false wakes beats an easier barge.
+  `turns.wake_threshold` is the EFFECTIVE threshold; the rollup has agreed /
+  missed / **not_comparable**.
 - Correlation (`em_shadow.ShadowTracker`) at turn-persist time: nearest crossing
   within `MATCH_WINDOW_S` (2.0s) wins and is **consumed**. `turns.dev_shadow`
   = was it scoring; `wake_counters.dev_*` = crossings with no turn.
@@ -340,8 +408,8 @@ FireOS flow while it exists, the wizard over USB/ADB.
 - **Unresolved (#117, #141): a plug degrades the whole audio subsystem.** Read
   #117 and JOURNAL 2026-08-12 first; codec, SoC and mixer state are IDENTICAL
   audible vs silent — **do not look there again**. Open: whether
-  `Ext_Speaker_Amp_Switch` gates the internal driver; only a **positive**
-  `skew` shows lost audio (healthy devices drift negative).
+  `Ext_Speaker_Amp_Switch` gates the internal driver; a **positive**
+  `skew` is lost audio, a negative one repeated audio (#1238); healthy is 0.
 - **No stereo**: the device duplicates L=R; the downmix is the controller's.
 - `tinymix` and the codec regmap (`/sys/kernel/debug/regmap/2-0018/registers`)
   exist. **Never `tinyplay` while the server runs** (wedges the device).
@@ -482,7 +550,7 @@ with no known mechanism; do not call it the cause.
   - **Action and volume buttons are inert while `linkDown`**, gated in `cmd`,
     not the evdev binding. **MUTE stays live** (hardware; inert would hand back
     a live mic).
-  - **A 5s action hold asks to pair, before that gate** (`client.PairHold` →
+  - **A 7 s action hold (`PairHoldDuration`) asks to pair, before that gate** (`client.PairHold` →
     `StartPairing`); the closing release is swallowed; the 2-min window closes
     early when the credential files change.
   - **Three link rings, kept three**: orange pulse = no controller; orange
@@ -492,6 +560,12 @@ with no known mechanism; do not call it the cause.
     unmuted, can enter privacy but never leave). `led/privacy.go` finds it by
     name; `server/privacy.go` reconciles after every press and at boot, always
     to muted. **Never read `power_button_state`** (blocks the console).
+  - **Dot 3: the mute button flips a hardware latch** (`gpio-privacy`,
+    `state`), reported as ONE `KEY_MUTE` 200 ms after the last change, so two
+    quick presses are two flips and one event. **Our mute follows `state`**
+    (`server/privacy_latch.go`), never a toggle per event; read at NewServer
+    before the mic starts; the periodic check can only ever mute; unreadable
+    `state` = an event may mute, never unmute.
   - **Mute ring is device-sovereign**: controller writes recorded, not painted.
   - **Volume arc** holds 2s against animations, not against an action press
     (`CancelVolumeDisplay()`, no repaint); expiry → `paintBaseLEDs`. Physical

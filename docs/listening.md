@@ -40,6 +40,16 @@ streams the audio that follows the wake word, until any one of:
 4. the session has been open for `maxOpen` (30s),
 5. the Echo is muted, or its data connection drops.
 
+**One setting adds to that: wake clips** (`wakeClipUpload`, off by default, set
+on each Echo by itself and never fleet-wide). With it on, a wake also sends the
+audio that led up to it, at most 2 seconds, so that a false wake can be heard
+and reviewed. It is held in the Echo's memory, never written to its storage,
+and sent only after the session has closed. Only a wake that opened a session
+has a clip; a score under the bar never does. Muting, a dropped connection or
+turning the setting off discards a clip not yet sent, and it never reaches back
+past a mute. The Echo reports the setting in `listen_state` (`wakeClips`), and
+the dashboard says so beside "listening privately".
+
 Rules 3–5 are enforced **on the Echo**, so a lost message, a crashed controller
 or a network partition cannot leave it streaming.
 
@@ -53,13 +63,16 @@ user asking, or being asked, to speak: the **action button**, and a Home
 Assistant **follow-up question** ("continue conversation", or an
 `ask_question` / `start_conversation` action). Both use the bounded turn stream (`mic_start` with
 `lock_mic:true`), which the Echo gates on speech and ends itself after 5s of
-nothing; the controller ends it at end of speech exactly as it closes a
+nothing (a follow-up waits for **Follow-up listening time**: 5s unless you
+change it, 15s at most); the controller ends it at end of speech exactly as it closes a
 session, and the Echo goes back to listening locally.
 
 ### What is honest to claim, and what is not
 
 - Say: *audio leaves the Echo only after it hears the wake word, and only
   until you finish speaking.*
+- With wake clips on, say instead: *...and the 2 seconds before it.* The first
+  statement is not true of that Echo.
 - Say: *a false wake sends a few seconds of audio you did not intend.* That is
   true of every wake word system, Amazon's included, and we publish it rather
   than be caught by it.
@@ -175,8 +188,13 @@ the first half-second of the *next* user's command.
 
 The Echo keeps a ring of recent processed audio (`ringMs`, 2s) with the
 capture time of every 80 ms frame. A wake reports the capture time of the
-frame that crossed; the session starts **260 ms before** it
-(`listen.WakeLead`), then continues live. The scorer crosses a few frames into
+frame that crossed. The session starts **where the wake word ended**: the
+Echo matches the ring's audio against marked takes of the wake word, carried
+inside the model file, and takes the median of where their ends land
+(`internal/wakeend`). A model without those takes, or a search with no
+answer within 800 ms of the crossing, falls back to **260 ms before** the
+crossing (`listen.WakeLead`). Either way the session then continues live.
+The scorer crosses a few frames into
 a command run on from the wake word, and starting at the crossing cut its
 first word: "time is it?" for "what time is it", on 5 of 9 VVV captures
 (2026-10-23). Offsets of 240–280 ms gave all nine whole with no "Jarvis"; the
@@ -216,6 +234,10 @@ The Echo scores against:
   frame at `owwThreshold`**: under the echo a real wake word often holds the
   bar for a single frame, and the reply alone never gets near the wake bar.
   With `OWW_MIN_FRAMES` above 1 the single-frame case does not apply.
+- while a **response** plays and `owwThreshold` is at or under
+  `bargeInThreshold`, still two consecutive frames at `bargeInThreshold`,
+  with no single-frame case: the wake bar is no higher than the pair bar.
+  Music alone keeps the normal wake rules there.
 
 At `owwThreshold` one frame is enough by default. `OWW_MIN_FRAMES` on the
 Echo (1–4, #294) asks for that many consecutive frames instead; the wake is
@@ -227,7 +249,8 @@ controller declines it (`listen_close`), so the rule lives in one place.
 
 ## Arbitration
 
-First to **hear** wins, not first to arrive. Each claim carries the time its
+The Echo that heard you loudest wins. When levels can't decide it, the first to
+**hear** wins, not the first to arrive. Each claim carries the time its
 audio was **captured**, in the controller's clock, measured so that time spent
 in flight cannot move it. A home WiFi link loses packets, TCP retransmits
 them, and a message can arrive seconds late; arrival time is exactly the

@@ -16,15 +16,16 @@ The Echo Dot runs FireOS 5 (API 22). Standard Go cross-compilation won't work �
 # fork, NOT upstream Binozo. It carries two GetAudioStream fixes: the
 # defer-in-loop leak (v2.9.2) and a fresh slice per read (fork PR #1, #607 —
 # one reused buffer meant queued batches were overwritten by the next read),
-# both now upstream (Binozo/GoTinyAlsa#2). It also carries a PLAYBACK fix
-# upstream does not have: WriteFrames blocks signals around pcm_write (fork
-# PR #2, #707). tinyalsa's pcm_write ignores the partial count a
+# both now upstream (Binozo/GoTinyAlsa#2). It also carries a PLAYBACK fix,
+# upstream since 2026-10-03 (Binozo/GoTinyAlsa#3): WriteFrames blocks signals around pcm_write (fork
+# PR #2, #711). tinyalsa's pcm_write ignores the partial count a
 # signal-interrupted WRITEI returns, so the rest of the buffer was silently
 # dropped — ~15 audible clicks an hour per device, on every playback path,
-# before; 0 after. Don't repoint it upstream until that one is there too.
+# before; 0 after.
 # Fork PR #4 (2026-11-08) added GetAudioStreamChunked for the donut loopback
 # (#1139), merged with a merge commit so 990b29c, the commit EchoMuse pins,
 # stays reachable from the fork's master; a squash would orphan the pin.
+# Upstream does not have that one, which is why the fork stays.
 git submodule update --init
 
 # Build the compiler Docker image (from device/)
@@ -114,6 +115,38 @@ Note the real buffer cadence: GoTinyAlsa's `GetAudioStream` reads the whole ALSA
   `angle` in auto mode was the loudest smoothed direction, not the locked
   mic, so the LED arc could point away from the audio. Found by an external
   review (Codex) of the mic pipeline.
+- **2026-12-27, the ring points at the voice, no longer at the locked
+  microphone** (`beamformer/pointer.go`, biscuit only). Wil: "never felt
+  accurate". The microphone `Lock` picks is not a direction: on a 72mm array a
+  voice is within 3dB at every microphone. 15LE, 39 wakes from one spot at 1m,
+  quiet office: the pick used all six microphones and landed on the two
+  nearest the talker 6 times (chance: 13).
+  - Arrival times (SRP-PHAT, 500-4000Hz, 5 degree grid, loudest 25 of 63
+    64ms frames) put 38 of the same 39 within 30 degrees, all seven mics;
+    the firmware's six edge mics lose nothing that matters.
+  - **The room before the wake is taken off as a cross spectrum.** Without
+    it the pointer went to steady noise: with 15LE's own room noise raised
+    9dB, 3 right, 12 wrong, 14 plain of 29 normal wakes; with it 29 right.
+    Whispers in the quiet room 8 -> 28 of 30.
+  - **Not over playback**: there it reads the Echo's own speaker (42 of 43
+    windows of music), so any loopback in the 3.5s kept means no pointer.
+  - Go code on the same recordings: 28 right, 0 wrong, 8 plain of 36; 0 of
+    12 pointed over music. Live on 15LE: 98-115ms, on its own goroutine; 5
+    of 7 wakes pointed at a cutoff of 0.07, 6 of 6 at 0.05, right by Wil's
+    eye, not measured against marked positions.
+  - The microphone `Lock` picks is unchanged. Picking it by arrival time
+    instead gave no clear gain in transcripts (60 commands, offline).
+  - Owed: radar (`RadiusMm` 0 keeps the old behaviour).
+  - **2026-12-29, the Dot 3 too.** 41C8, talker at 6 o'clock in a quiet lounge:
+    `Lock` picked the 9 o'clock microphone on 7 wakes of 8, then the 3 o'clock
+    one on the next two. Its array is 65mm between opposite microphones (Wil,
+    2026-11-04). The Go code on 16 minutes of film sound from one speaker close
+    to the volume-up side (2026-11-28 captures): 93 of 93 bursts within 30
+    degrees of it. Its loopback is its own PCM, bit-exact zero when idle (3 x
+    120s), so playback comes from there (`PlayedWithin`, held 500ms).
+    The LEDs of both Dots straddle the hours, so one bright LED was 15 degrees
+    off at every button: a direction between two LEDs now lights both alike, on every board
+    (`directionLift`, Wil's idea).
 
 The always-on wake stream (`mic_start` without `lock_mic`) is **ungated and AGC-free**: every 32ms period is sent continuously (batched into 80ms frames) so openwakeword scores an uninterrupted stream, and no adaptive gain state can drift with room noise. The VAD gate and AGC apply only to bounded `lock_mic` turn streams (button-triggered), which get a fresh `ResetAGC()` per stream.
 
@@ -374,6 +407,32 @@ own files that informed it stay off the repo (Amazon's).
     Process call, a 160ms batch, so its time constant is ~32s, not the ~10s
     its comment says.
 
+## Building the listening layer: how we work (Wil, 2026-11-20)
+
+- **2026-11-20, why the rules exist.** For a week the donut and Dot 2 showed
+  "200 ppm" loopback drift, 16 ms slips, stale echoref locks and a mic clock
+  running 176-270 ppm fast. Each got a compensator or a tuning pass (aligner
+  follow, re-centre, governor, SCHED_FIFO readers). Hardware timestamps then
+  showed one cause: readers took audio at the hardware pointer, before the DMA
+  had written it. Reading a period behind (#1238) made both PCMs exactly
+  nominal and the aligner made 0 moves; SCHED_FIFO had made it worse (stale
+  reads every ~2 s). Measured at the source first, it was a day.
+- **2026-11-20, the lock as the stage that cannot be trusted.** One still
+  talker at 3 m on 15LE: the lock went ch4, ch0, then the ch1/3/5 side across
+  six tries. Adjacent taps beside it would have bet on a wrong side; evenly
+  spaced taps caught every announcement. The LED arc reads the same lock.
+- **2026-11-20, catches versus attempts.** The second 15LE round cut 6 of 6
+  announcements but took about 10 attempts. The first round's attempt count
+  was never taken. A protocol records each attempt.
+- **2026-11-20, CPU grows per idea.** Three reply taps took a Dot 2 reply
+  from 69% to 97% of a core (peak 126%); on the donut three taps plus four
+  filters were 107%, 149% peak. Each scorer runs its own melspec and
+  embedding; native melspec (#1216) took ~20 points off a donut reply on the
+  bench and is not merged.
+- **2026-11-20, sprawl.** Six worktrees held uncommitted bench code, one of
+  them ~1,000 lines across 33 files on a base a week old; `client/data.go`
+  1,669 lines, `cmd/server.go` 1,982.
+
 ## Key Go packages
 
 | Package | Role |
@@ -429,6 +488,81 @@ own files that informed it stay off the repo (Amazon's).
   2.10.7 (2026-10-17); 2.10.0-2.10.6 run 9.1.1. Drop the old names when
   supporting those stops being worth the warnings. Interop now checks the
   delay round trip on both.
+- **2026-12-26, turn audio goes up as Opus** (`opus_turns`, frame `0x09`;
+  Wil: first step towards Echoes away from home, and it helps weak WiFi).
+  24 kbps asked for, 21-23 sent, against 256 raw. Word errors on 60 recorded
+  commands (15LE, 1 m, one talker, quiet office), three starts each, Parakeet,
+  one 80 ms packet per frame: whispered raw 7.9%, complexity 5 7.9%, complexity
+  2 7.2%; normal voice 1.8, 0.4, 1.1%. Every 95% interval includes no change;
+  the widest reaches 5.7 points better and 3.8 worse. Not measured: 3 m, a TV
+  on, other speech-to-text engines.
+  **The controller's speech gate cannot judge decoded audio**, so the Echo
+  scores it (next entry). On the same lines, after the wake word, the gate
+  before #1445 (640-sample chunks, mean of two) opened for 23 of 30
+  whispers raw and 15 as Opus; complexity 5 and 10 gave 18 and 17, 48 kbps 18,
+  64 kbps 20, so no setting repairs it. Silero's own framing (512, max) opened
+  for 30 of 30 with or without Opus. That did not hold in a quieter
+  room the same evening: with #1293's fix, 30 live whispers opened 28 times raw
+  and 18 as Opus (32 kbps 20), so the gate has to score raw audio. Normal voice 28 raw, 29 Opus. A round-trip
+  through the codec costs whispers a little score, and that gate's median
+  whisper is 0.60 against a bar of 0.5.
+  CPU on 15LE at 1.3 GHz (`tools/opus_bench`, 60 s of speech, firmware idle
+  beside it): complexity 0 1.8% of a core, 2 2.8%, 5 4.1%, 8 6.9%; at 2 a
+  packet takes 2.2 ms, 3.6 at most. 16, 24 and 32 kbps cost the same. The
+  encoder needs no float sources while `DISABLE_FLOAT_API` is set, which
+  corrects 2026-11-10 above.
+- **2026-12-26, the Echo scores each Opus frame itself** (`turnscore.go`, one
+  byte ahead of the packet). The controller's gate opened for 28 of 30 quiet
+  whispers raw and 18 as Opus (complexity 5 at 32 kbps 20, 12 dB of gain before
+  the encoder 24), yet speech-to-text lost little: words wrong raw 3.8%, 24
+  kbps 4.8% (95% interval of the difference -1.1 to +3.3), 32 kbps 6.3%, with
+  the gain 5.8%, over 28 of them with three starts each. So the gate was the
+  loss, and it scores raw audio now. On 15LE over the same 30 recordings the
+  Echo opened for the same 28 as the controller, every turn at the same frame,
+  peaks equal to four places. Cost beside the live firmware and its wake word,
+  1.3 GHz: scoring 12.6 ms a frame and encoding 4.0, 21% of one core and only
+  while a turn is open; worst frame 46 ms by the clock against 80. The encoder
+  alone reads 4.0 ms here and 2.2 run back to back; probably a cold cache,
+  not checked. No microphone batch was dropped. Radar and donut the next
+  day, same test beside their live firmware: 16.8 and 16.7 ms a frame, both 21%
+  of a core; worst frame 47 and 41 ms; no batch dropped, same 28 of 30 at the same
+  frames. Donut's kernel parks idle cores
+  (`/proc/hps`, floor of two of its four; 2 or 3 seen online), so read `present`, not
+  `online`, for how many it has.
+  **Live the next day** (15LE at 1 m, one talker, marks set beforehand): 50
+  turns, all as Opus with the Echo's score, 0 capture drops in 20 minutes.
+  Normal commands 5 of 5, and 5 of 5 over music. Whispers in a room at -40 dBFS
+  opened 14 of 15 (mark 12), one word wrong in 14. Silent wakes opened 3 of 14 (mark
+  1), all on the second or third frame, the wake word's own tail; the same turns replayed
+  from raw with the old scoring open 2, so Opus is not why. Replaying the
+  Echo's raw stream gives its scores to 0.01 on 47 of 50 turns once the first
+  60 ms are silenced, as `OpenLead` does. The controller scoring the same Opus
+  audio would have opened 12 of the 15 whispers.
+- **2026-12-13, 9.1.1 dropped: the device sends the spec's forms only (Wil).**
+  MA 2.10.16's log flagged C95 (and GA Office) "non-compliant client" on four
+  forms; the interop run found a fifth (`pair-finalize` without `pair-init`).
+  aiosendspin is at 13.1.0 (2026-12-09) and #393 (open) removes acceptance of
+  all of them, which would leave every Echo unpairable on a current MA; MA
+  2.10.0-2.10.6 (9.1.1, before 2026-10-17) is the only server that needs
+  them. Also fixed with it: `client/state` listed only `set_static_delay`, so
+  under the current spec (the state's list is the one a server reads) a strict
+  server must treat volume and mute as read-only. Interop: 13.1.0 and 10.2.1,
+  both with `allow_noncompliant_clients=False`, every scenario PASS and no
+  warning; the same harness on main's code fails with all five.
+- **2026-12-15, Opus turned to noise 15-30s into a track on 2.21.0-ea.1.**
+  Reported on an Echo Dot 3rd gen with Music Assistant 2.11.0rc10 (aiosendspin
+  14.0.0), Spotify through MA's Opus; firmware 2.20.0 played the same thing
+  cleanly. Cause: the hello change above. aiosendspin sends 9.1.1's 9-byte
+  chunk header to a client whose hello lists player `supported_commands`
+  (`_legacy_hello`, `connection.py`), so 2.20.0 got 9 bytes; the spec hello
+  gets 13. The device guessed the length for Opus from byte 9, the top byte
+  of `send_ahead` (µs), which is zero only under 2^24µs = 16.78s ahead. MA
+  sends a non-live stream up to 30s ahead, so once it got past 16.78s every
+  packet reached libopus with four header bytes in front. FLAC was safe (told
+  apart by its sync code). The interop Opus scenario never got past ~3s
+  ahead. Fix: the header is always 13 bytes; new interop scenario
+  `scenario_opus_far_ahead` sends 23.5s ahead and fails on the old parser
+  (decode error), passes on 14.0.0, 13.1.0 and 10.2.1.
 - **2026-11-10, left/right pairs survive a stereo request.** MA 2.10.9
   (`controllers/streams/audio.py`) pans a left or right player with
   `pan=stereo|c0=FL|c1=FL` when the format is stereo, so the Echo gets its own
@@ -658,8 +792,10 @@ above the rest). Its TDM is 4ch S32_LE at 16kHz on two tlv320aic3101, and:
   fitted.
 
 - **`RingLED0`** is the angle of the ring's LED 0 in the microphones' frame:
-  240 on biscuit, 195 on the donut, whose LEDs straddle the hours, LED 0 the
-  first clockwise past 6 o'clock (`ringLEDFor`).
+  225 on biscuit, 195 on the donut (`ringLEDFor`). Both rings straddle the
+  hours. Biscuit had 240 until 2026-12-29, 15 degrees off: LEDs 7, 10 and 2
+  lit on C95 read as 75, 165 and 285 degrees (Wil, 2026-12-24). Radar still
+  has 240, unchecked.
 
 - The idme `miccal.0-3` values are not applied: read as Q30 they are within
   0.3dB of each other, and stock's config names a Q14 default, so the format
@@ -739,6 +875,52 @@ push and every connect.
   since the score plateaus for 2-4 frames. The part of the first frame before
   the lead is silenced on a copy: the ring's buffer is shared.
 
+- **2026-12-10: the lead is now found per wake (`internal/wakeend`, #1173),
+  and `WakeLead` is the fallback.** Subsequence DTW of the ring's mel frames
+  against marked takes of the wake word (templates, stamped into the
+  classifier's ONNX metadata); the median of the templates' ends. Judged by
+  Whisper's clean-start window, not a marked end: cutting AT the aligner's
+  end gave a clean transcript on only 17 of 37 run-on clips, and 8 of 168
+  clips have no clean cut at all ("Jarvis is" -> "this is"). Chatterbox set,
+  7 cloned voices x Hey Jarvis/Hey Verona x 6 commands x 2 takes, decided at
+  the crossing with no lookahead: run-on 14/29 clean vs WakeLead's 12/29;
+  paused 44/46 vs 38/46. Tried and not used: a trained BiGRU end detector
+  (ties DTW, 18/31, only once the test engine is in its training; 54% at
+  ±30ms on an unseen engine), a silence-first rule (adds nothing once
+  templates are licensed Kokoro/Piper), extending through falling energy,
+  shifting the cut, averaging DTW with the detector, marking templates at
+  their own window centre (all flat or worse). Same-voice "enrolment"
+  templates did not beat 72 cross-voice ones. Piper x24 = x72. Scripts and
+  numbers: em-diag/wake-end-2026-12-09, notes plan-wake-end-2026-12-05.md.
+  15LE (armv7): 52 ms per wake with the C/NEON DTW (Go loops: 217 ms); fewer
+  templates or a 1.3 s ring cost accuracy. Bench 2026-12-10, 15LE, one real
+  speaker, Hey Verona (Piper x32 templates): 9 turns, no wake word in any
+  transcript (the fixed lead had let "Hey Verona" through); leads 75-325 ms.
+  3 of 7 transcripts began with a stray "Now"/"They": re-cutting the
+  recordings, two needed the cut 80-120 ms later and Whisper heard the third
+  clean (so possibly HA's STT). +120 ms would have cleaned all seven without
+  losing a first word, but the offline set says shifting does not help:
+  decide on a real-voice set judged with HA's own STT.
+- **2026-12-20, real voice: the stock Hey Mycroft templates end the word
+  ~260 ms early; snap-to-pause decided (Wil).** Wil, Yeti Nano at ~1 m, 10x
+  "Hey Mycroft, (command)" + 10x "Hey Verona, (command)", truth = start of the comma
+  pause; the Echo's pipeline offline (oWW crossing 0.5, 2 s ring, reference
+  DTW). Mycroft with the shipped Piper x32 templates: median -260 ms, 8/10
+  more than 150 ms early (fixed lead: -295 ms, so not a regression); Verona
+  (forge-stamped) +35 ms, 8/9 within 80 ms. Not the window: extending the
+  ring 80-240 ms past the crossing changed nothing. Not the -35 dB trim (it
+  removes 0 ms from the real takes). Templates from Kokoro run-on clips were
+  worse (-375 ms); leave-one-out templates from Wil's own takes -75 ms (test
+  only, not shippable). So synthetic "-croft" is shorter than a real one.
+  Snap: wait 300 ms after the crossing and start at a >= 200 ms pause (every
+  10 ms frame below the ring's p98 - 25 dB) found after the DTW end, else the
+  DTW end: paused Mycroft -260 -> +25 ms (9/10 within 80); Kokoro run-on
+  unchanged (66/87, none late; 150 ms pauses gave one late snap that would cut
+  the first command word). This revives 12-10's silence-first WITH lookahead
+  (it added nothing decided at the crossing). Next: per-Echo offset learned
+  from wake scraps in transcripts. One speaker; run-on set synthetic.
+  Data: em-diag/wake-end-mycroft-2026-12-17/yeti/RESULTS.md.
+
 - **A crossing inside an open session is words, not a wake** — `Gate.Open`
   refuses and `onWakeCrossing` drops it.
 
@@ -800,6 +982,11 @@ push and every connect.
   Ruled out the same night: cutting the reply's 175Hz voicing peak by 6dB
   (same story text, no gain), and the centre mic is the wrong one to score:
   offline the edge mic facing the talker scored about twice its recall.
+- **2026-12-20, voice barge over a long LLM reply missed (15LE, dev add-on,
+  house HA 2026.12.2).** Reply-window wake peak 0.16 under the 0.25 bar for
+  950 frames (76 s); radar-TTS barges 0/2, a person 1 of several. Same
+  weakness as the 11-06 barge record (centre mic 9-35%); not attributed to
+  that bench firmware (no A/B run).
 
 ## On-device wake word (shadow mode)
 
@@ -1335,6 +1522,8 @@ enabled it and nothing happened" this removes.
   near forge's ~1.6/h: it does not unlock 0.15/0.3. Tracker item 3 closed,
   no.
 
+- **2026-12-12, replies keep the pair rule whatever the thresholds (#1281).** With `owwThreshold` at or under `bargeInThreshold` the playback rules switched off, so one frame of the Echo's own reply could barge: danielhernik's office Dot 2 (both 0.25, powered speakers on the jack, 1.5–3.8 dB of AEC) cut a reply at 0.317 with nobody talking, then opened a phantom `no_speech` turn, which is audio leaving the Echo on no wake word. The fix asks two consecutive frames at `bargeInThreshold` during a reply (`replyAudible`), no one-frame rule. This RAISES the reply bar when `owwThreshold` < `bargeInThreshold` (0.20/0.25: a pair at 0.25), against the 2026-07 rule that the barge bar "never raises" (JOURNAL.md:475). Chosen anyway: it matches `em_barge.decide`, which already paired at the barge bar, so only the Echo changed; and fewer false wakes during a reply fits "smarter, not more sensitive" (Wil, 2026-11-28). The alternative, a pair at the lower of the two, would have loosened the controller too. Music alone keeps the never-raises rule. The jack-AEC cause is open on our side.
+
 ## The external audio jack
 
 Three separate faults, all fixed 2026-08-09 (#80), and one non-fault worth
@@ -1492,6 +1681,8 @@ Two traps for whoever picks this up:
   minutes and reached -14.8s in one uptime with `stalls=0`. That growth is
   step-shaped, so steps do not distinguish drift from overruns either. The
   field is named `skew` and says `lost`/`capture fast` for this reason.
+  **Superseded by #1238 (2026-11-20):** the surplus was stale periods read
+  twice, not a fast clock. Healthy is 0ppm, and the label now says `repeated`.
 
 **Stereo is not supported and the device end is not the blocker.** ALSA is
 already opened with two channels and `PumpPeriod` duplicates L=R; the mono
@@ -1959,6 +2150,29 @@ offered a switch it will ignore.
 Volume is **state, not a setting** — it rides the config channel but has no dashboard control (the slider was removed 2026-07-25: `SeedVolume` ignores later pushes, so moving it did nothing until the device restarted and any real volume change overwrote it). It is listed in `em_config_sections.STATE_KEYS`, exempt from section scoping, and shown read-only on the Status tab.
 
 Volume persists through reboots **controller-side**: every device `volume_state` report is stored into the device's `startupVolume` config, and the device restores it via `Server.SeedVolume` on the **first config push per run only** (later pushes must not stomp live changes). Until seeded (or a local volume change makes the device authoritative), the device suppresses its connect-time `volume_state` report — reporting the boot-default level is what used to clobber the stored value on reboot. Mute is the opposite: **device-sovereign**, persisted locally in `/data/local/etc/echomuse/state.json` (survives OTA slot flips; written on toggle, restored at boot pre-connect — ADC mute immediately, red ring/button LED after LED init). **The write is synced, not only atomic (#849, 2026-10-11):** temp file, `Sync`, rename, then a sync of the directory. Write-then-rename alone survives a torn write but not a power cut: ext4 can commit the rename ahead of the data. In the 2.26.0 UAT a mute followed by pulling the power within seconds left VVV with a zero-length `state.json` ("unreadable, ignoring", boots unmuted) and 15LE with the previous `{"muted":false}`, twice each, while C95 kept its mute on timing; the same step had passed in the 2.25.0 UAT for the same reason. An unreadable file still boots unmuted. `sendspin/store.go`, `aec/persist.go` and `config/report.go` use the unsynced pattern and were left: losing them costs a re-pair, a re-learn or a snapshot.
+
+- **2026-12-02, Dot 3 mute follows the privacy latch, on 41C8.** Before the fix
+  (v2.20.0-ea.3), presses about 0.17 s apart left the ring and the button LED
+  opposite until a reboot: the gpio-privacy driver merges flips into one
+  `KEY_MUTE`, and we toggled per event. On the fix build (20261130-0751-dev):
+  6 slow presses, 5 double-taps, and runs of 3 and 4 quick presses all kept
+  `state` and `state.json` in agreement, the saved mute following within
+  ~0.25 s. A mute press raised the gpio-privacy interrupt count by 3 to 5, an
+  unmute by 1. **Presses faster than about 0.2 s are partly dropped by the
+  hardware**: three quick presses flipped the latch only twice (muted for
+  0.2 s), so neither LED showed anything; a deliberate press mutes. Wake word
+  ignored while muted, answered unmuted. Restart, reboot and power-cut checks
+  not yet done.
+- **2026-12-05, the Dot 3's privacy latch survives a warm reboot, on 41C8**
+  (same fix build, over the USB console). Muted, then: firmware restart (kill
+  `server`) came back muted ("restoring persisted muted state"), `mic_start`
+  rejected; a clean reboot came back with `state` still 1, muted restored
+  before registering, `mic_start` rejected, and the button LED red throughout.
+  Unmute cleared ring and button together and the wake word answered. A cold
+  boot (moved to the dock, so USB power cut) from UNMUTED came up 0 and
+  unmuted; a power cut while muted is untested. **`reboot` does nothing on
+  emOS** (Amazon's binary needs Android's property service): a clean reboot
+  from the console is `kill -TERM 1`, which runs init's `do_shutdown`.
 
 ## LED priority system
 

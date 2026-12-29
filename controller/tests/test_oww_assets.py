@@ -32,6 +32,13 @@ def _base(md5_rt="rt1", md5_mel="mel1", md5_emb="emb1"):
 NOW = int(time.time())
 
 
+@pytest.fixture(autouse=True)
+def _db_beside_tmp(tmp_path, monkeypatch):
+    """desired_assets stamps stock classifiers into a cache beside the DB
+    (em_wakeend); keep it out of the checkout."""
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "echomuse.db"))
+
+
 def test_a_device_with_everything_is_a_noop():
     """The sync must be idempotent — it runs on every enable, not just once."""
     desired = _base() + [_asset("hey_mycroft_v0.1.onnx", "c1", "classifier")]
@@ -502,7 +509,6 @@ def test_the_connect_reconcile_is_not_gated_on_the_wake_word_mode():
     the controller's wake word never got the runtime or the speech gate's
     model, and could not switch mode without an install first."""
     import ast
-    from pathlib import Path
     _, fn = _sources.find_def("em_oww_sync.reconcile")
     for node in ast.walk(fn):
         if isinstance(node, ast.If) and "MODE_OFF" in ast.unparse(node.test):
@@ -515,7 +521,6 @@ def test_the_reconcile_never_changes_a_devices_mode():
     """Repair, never switch: a device missing its model keeps its mode and
     answers the button until the install lands (Wil, 2026-09-22)."""
     import ast
-    from pathlib import Path
     _, fn = _sources.find_def("em_oww_sync.reconcile")
     for node in ast.walk(fn):
         if isinstance(node, (ast.Assign, ast.AugAssign)):

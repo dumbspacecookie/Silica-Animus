@@ -44,6 +44,7 @@ Device WebSocket protocol:
     <binary> [0x01][seq_hi][seq_lo][PCM mono S16_LE 2560 bytes]
     <binary> [0x06][JSON {"adverts": [...]}]   (only if ble_adverts_data)
     <binary> [0x07][session u32][seq u16][PCM]  (only if listen_session)
+    <binary> [0x09][session u32][seq u16][speech u8][Opus packet]  (only if opus_turns)
 
   /data — Server → Device:
     <binary> [0x02][PCM mono S16_LE 48kHz — 4096 bytes per period]
@@ -62,7 +63,6 @@ import logging
 import os
 import signal
 import socket
-import struct
 import time
 
 from aiohttp import web
@@ -88,6 +88,7 @@ import em_config_types
 import em_dbwriter
 import em_tasks
 import em_device
+import em_opus
 import em_platform
 import em_boards
 import em_tcp
@@ -96,6 +97,7 @@ import em_eq
 import em_limiter
 import em_mbc
 import em_scenes
+import em_turnclock
 import em_shadow
 import em_wire
 import em_wakeword
@@ -113,6 +115,7 @@ import em_wake_listen
 import em_button_events
 import em_planes
 import em_control_handlers
+import em_wake_bar
 
 _LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s — %(message)s"
 
@@ -181,7 +184,6 @@ MDNS_NAME    = os.environ.get("MDNS_NAME", "echomuse")
 DB_PATH      = os.environ.get("DB_PATH", "echomuse.db")
 
 # Device approval mode — overridden by system_config after db.init()
-DEVICE_APPROVAL = os.environ.get("DEVICE_APPROVAL", "strict")
 
 
 PING_INTERVAL_SEC = 5.0
@@ -282,6 +284,7 @@ CONTROL_HANDLERS = {
     "sendspin_token":   em_control_handlers.on_sendspin_token,
     "wifi_result":      em_control_handlers.on_wifi_result,
     "playback_stats":   em_control_handlers.on_playback_stats,
+    "playback_started": em_control_handlers.on_playback_started,
     "oww_shadow_cross": em_control_handlers.on_oww_shadow_cross,
     "oww_wake":         em_control_handlers.on_oww_wake,
     "listen_state":     em_control_handlers.on_listen_state,
@@ -344,7 +347,7 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
 
         loop         = asyncio.get_event_loop()
         approval_mode = await loop.run_in_executor(
-            None, db.get_config, "device_approval", DEVICE_APPROVAL
+            None, db.get_config, "device_approval", "strict"
         )
         row          = await loop.run_in_executor(None, db.get_device, device_id)
 
@@ -459,7 +462,7 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
         await device.send_control({
             "type": "ack",
             "device_id": device_id,
-            "features": em_wire.CONTROLLER_FEATURES,
+            "features": em_opus.announce(em_wire.CONTROLLER_FEATURES),
             # The device's wall clock. An Echo has no RTC that survives a
             # power cut and boots reading 2010; under emOS nothing ever
             # corrects it, because bionic resolves through Android's property
@@ -480,9 +483,9 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
         config = await loop.run_in_executor(
             None, db.get_effective_device_config, device_id
         )
-        # A stored value of the wrong type fails the device's whole decode and
-        # the conversions below; dropped, it reads as absent at both ends.
-        config, bad_keys = em_config_types.drop_invalid(config)
+        # A wrong-typed stored value fails the device's whole decode and the
+        # conversions below, so it is dropped. The wake bar is em_wake_bar's.
+        config, bad_keys = em_config_types.drop_invalid(em_wake_bar.apply(config))
         if bad_keys:
             log.warning(f"[control] {device_id}: stored config has values of "
                         f"the wrong type, not sent: {', '.join(bad_keys)}")
@@ -493,9 +496,9 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
         if device.sendspin_capable and row["label"]:
             config = {**config, "sendspinName": row["label"]}
         await device.send_control({"type": "config", **config})
-        device.oww_threshold = float(config.get("owwThreshold", em_device.OWW_THRESHOLD))
-        device.oww_model     = config.get("owwModel", f"{em_device.OWW_MODEL}_v0.1")
+        device.mirror_wake_words(config)
         device.wake_arb_ms   = int(config.get("wakeArbitrationMs", 300))
+        device.follow_up_s   = em_turnclock.follow_up_seconds(config.get("followUpTimeoutS"))
         device.mic_gain_db   = float(config.get("micGainDb", 24))
         device.adc_gains     = (int(config.get("adcMicpga", 40)),
                                 int(config.get("adcDigitalGain", 88)))
@@ -512,6 +515,7 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
             await device.push_config(wakeWordEnabled=device.wake_word_enabled)
         device.wake_clip_capture = bool(config.get("wakeClipCapture", False))
         device.wake_clip_min_score = float(config.get("wakeClipMinScore", 0.20))
+        device.wake_clip_upload = bool(config.get("wakeClipUpload", False))
         device.stream_reply = bool(config.get("streamReply", False))
         device.barge_in_enabled = bool(config.get("bargeInEnabled", False))
         device.barge_threshold  = float(config.get("bargeInThreshold", 0.6))
@@ -565,16 +569,7 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
         device.limiter_release   = float(config.get(
             "limiterRelease", em_limiter.DEFAULT_RELEASE_MS))
         device.led_scene     = em_scenes.resolve(config)
-        # #263: hand the device its current listening animation so a wake it
-        # detected ITSELF can light the ring immediately, instead of waiting
-        # for leds_listening to make the round trip (measured +522ms before
-        # the ring moved; control-plane tail reaches 2s, #139). The
-        # controller's frame still lands within an RTT and takes over — the
-        # device just stops being two hops behind its own event.
-        if device.led_anim_capable and device.led_scene.get("listening_anim"):
-            await device.send_control(
-                {"type": "config",
-                 "listeningAnim": device.led_scene["listening_anim"]})
+        await em_leds.ring_on_connect(device)
         # Initialise volume from stored config — device will report its real
         # value via volume_state on connect, but this seeds a sane default
         # in the window before that first message arrives.
@@ -638,7 +633,7 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
         async def _start_conversation(_d=_device_ref) -> None:
             # HA has finished asking; the answer is whatever is said next.
             # Same shape as the button turn — a deliberate act with no wake
-            # word, so mic_stop/mic_start_turn to get the beam-locked stream,
+            # word, so mic_stop/mic_start_follow_up to get the beam-locked stream,
             # and preroll_discard 0 because there is no wake-word tail to trim.
             #
             # The mute check is here rather than a refusal further up because
@@ -664,11 +659,11 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
             _d.oww_paused_since = asyncio.get_event_loop().time()
             try:
                 await _d.mic_stop()
-                await _d.mic_start_turn()
+                window = await _d.mic_start_follow_up(_d.follow_up_s)
                 await em_turn.run_voice_locked(
                     _d,
                     trigger_label=esphome.CONVERSATION_TRIGGER,
-                    is_wakeword=False,
+                    is_wakeword=False, follow_up_timeout=window,
                 )
             finally:
                 # Back to the ch6 omni wake stream, exactly as the button turn

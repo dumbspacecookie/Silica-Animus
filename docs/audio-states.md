@@ -33,13 +33,14 @@ These are settled and the rest follows from them.
 
 - **The device mixes; the controller decides.** Two independent PCM streams
   reach the device and are summed at the ALSA write
-  (`speaker/pcm_speaker.go:277`). The controller never mixes.
+  (`Mixer.Mix` in `device/internal/bindings/speaker/mix.go`, called from the
+  write loop in `pcm_speaker.go`). The controller never mixes.
 - **Voice is never attenuated.** Ducking lowers the bed under it, never the
   response itself.
 - **Audio that has left the controller cannot be un-sent.** `LEAD_S` = 4.0s of
   music is already in the device's buffer when a wake word fires, against a
   device depth of `audioChanDepth` = 128 × 42.7ms ≈ **5.46s**
-  (`pcm_speaker.go:37`). Anything the controller wants to change about audio
+  (`audioChanDepth` in `pcm_speaker.go`; a period is 2048 frames at 48kHz). Anything the controller wants to change about audio
   already in flight needs a control message, not a change of what it sends.
 - **A voice turn ducks music; it does not pause it.** Pausing needs a seek to
   resume and a Music Assistant flow stream cannot seek, so a 28s turn cost 28s
@@ -59,7 +60,7 @@ underneath on its own plane and is ducked rather than displaced.
 | # | Owner | Plane | Takes ownership by | Releases on |
 |---|---|---|---|---|
 | 1 | Voice turn (wake word or button) | voice | `em_player.interrupt()` — **unconditional**, even with nothing playing | `resume_interrupted()` at turn end |
-| 2 | HA announcement | voice | same `interrupt()` path | announcement playback completes |
+| 2 | HA announcement | voice | same `interrupt()` path | announcement playback completes, or the action button is pressed (`em_button.STOP`; the press starts no turn) |
 | 3 | Timer alarm ring | voice | `start_timer_alarm()`, bursts gated on `speaker_busy` | dismissal (button / spoken / CANCELLED) or `MAX_RING_S` = 15 min (Voice PE's) | **[today]** |
 | 4 | Media / music | music | `em_player.play()` | `stop()` / `pause()` / device gone |
 
@@ -87,13 +88,13 @@ than to weaken this rule.
 
 **`0x04` and `0x05` mean different things in each direction** and are
 disambiguated only by which way the frame is travelling
-(`device/internal/client/data.go:27-45`). Nothing enforces that beyond the
-reader being on one end of the socket. Worth knowing before adding a frame
-type.
+(the frame-type constants in `device/internal/client/data.go`). Nothing
+enforces that beyond the reader being on one end of the socket. Check this
+before adding a frame type.
 
 The device holds one `audioStream` per plane, each `audioChanDepth` deep, and
 mixes them at the write with the current duck gain applied to music only
-(`pcm_speaker.go:123-125`, `:277`). The sum **saturates rather than wraps** — a
+(`voice`, `music` and `duckTarget` on `PcmSpeaker` in `pcm_speaker.go`). The sum **saturates rather than wraps** — a
 wrap turns a loud peak into a full-scale opposite-polarity one, far worse than
 clipping.
 
@@ -102,7 +103,7 @@ clipping.
 ## 4. Capability degradation — `audio_mix`
 
 `em_player._frame_types()` picks the plane from the device's announced
-capability (`em_player.py:70`):
+capability (`controller/em_player.py`):
 
 | Firmware | Music plane | Voice turn does | Consequence |
 |---|---|---|---|
@@ -121,22 +122,20 @@ silence, not degraded behaviour.
 
 | # | Precondition | Action | Music | Voice | Status |
 |---|---|---|---|---|---|
-| V1 | music playing, `audio_mix` | `interrupt()` sets `ducked`, sends `duck on`, feed lead drops `LEAD_S` 4.0s → `TURN_LEAD_S` 1.0s to yield the shared data plane | continues, attenuated by `duckDb` (default −18dB) | response on `0x02` | [today] |
+| V1 | music playing, `audio_mix` | `interrupt()` increments `duck_depth`, sends `duck on` on the first, feed lead drops `LEAD_S` 4.0s → `TURN_LEAD_S` 1.0s to yield the shared data plane | continues, attenuated by `duckDb` (default −18dB) | response on `0x02` | [today] |
 | V2 | music playing, no `audio_mix` | `interrupt()` → `pause()`, `resume_after = True` | stops, bookmarked | response on `0x02` | [today] |
 | V3 | turn ends | `resume_interrupted()` releases ownership, `duck off` | back to unity | — | [today] |
 | V4 | user command during the turn | recorded as `pending`; **overrides** our auto-resume | last write wins | — | [today] |
-| V5 | duck released before the response finishes | — | **lifts early, competes with the tail** | — | **bug, #261** |
+| V5 | a second owner overlaps the turn | `interrupt()` increments `duck_depth`; only the last `resume_interrupted()` sends `duck off` | stays ducked until the last owner ends | — | [today], fixed in #261 |
 
 Before the V1 mix, firmware applies `responseLevel` only to the voice plane:
 Low / Medium / High request 0 / +6 / +12dB above device volume. The effective
 boost is capped against the live device-volume ramp, so the combined gain
 cannot exceed unity and converges to no boost at maximum volume.
 
-**V5 is #261 and is unexplained.** `em_player` logs only the failure paths
-(`duck failed` / `unduck failed`), so a duck that is sent, applied, and then
-released early is completely silent in the log. Add the log line before
-theorising: "the duck never went out" and "the duck went out and something
-released it" want opposite investigations.
+**V5 was #261**: the first of two overlapping owners to finish lifted the
+duck. `em_player` now logs each step (`duck ON`, `duck held`, `duck released`)
+with the depth, as well as `duck failed` / `unduck failed`.
 
 ### 5.2 Stop and flush
 
@@ -148,8 +147,9 @@ released it" want opposite investigations.
 | F4 | voice turn starts over music | **neither** | flushing would discard the buffered audio that makes ducking instant, and on a non-seekable stream it is gone for good | [today] |
 | F5 | alarm dismissed | `speaker_flush` | otherwise the ring plays out of ~5.5s of device buffer | **[today]** |
 
-The gate for F1/F2 is `em_player.py:481`. **A voice turn must never send
-`music_flush`** — the device's own handler says so (`control.go:520`) and it is
+The gate for F1/F2 is `_halt` in `em_player.py`. **A voice turn must never send
+`music_flush`** — the device's own handler says so (the `music_flush` case in
+`device/internal/client/control.go`) and it is
 the whole reason the second plane exists.
 
 ### 5.3 Timer alarm **[today — #167]**
@@ -169,7 +169,7 @@ process.
 
 ---
 
-## 6. Sendspin — a second producer for the music plane **[built — Early Access firmware, on hardware since 2026-10-01]**
+## 6. Sendspin — a second producer for the music plane **[shipped in 2.26.0; on hardware since 2026-10-01]**
 
 Synchronised multi-room playback via the Open Home Foundation's Sendspin
 protocol, which Music Assistant speaks natively. Placement decided 2026-08-22
@@ -280,39 +280,40 @@ interop test confirms Music Assistant redials by itself after that goodbye.
 Not built: telling Home Assistant's media player entity that the Echo is
 playing synced music (S1's "controller told"). It shows idle meanwhile.
 
-### 6.4 Where aiosendspin 9.1.1 and the spec disagree
+### 6.4 What the device sends, and what it still accepts
 
-The device has to work with the library Music Assistant runs, and in several
-places that is not what the spec (main, 2026-09-17) says. The device sends
-9.1.1's form and accepts both wherever the two can be told apart:
+Since 2026-12-13 the device sends only the spec's forms (Sendspin/spec
+`daf681a`), so it needs aiosendspin 10.x or later: **Music Assistant 2.10.7
+or newer**. aiosendspin 9.1.1 (MA 2.10.0–2.10.6) rejects the spec's
+`supported_pair_methods` object and `client/pair-init`, and is not
+supported. Newer aiosendspin logs every replaced form as a "non-compliant
+client" and plans to refuse them (aiosendspin #393); the interop harness
+runs a strict server, so any of them fails it.
 
-- **Fragments**: 9.1.1 uses type bytes 2 ("more") and 3 ("end"); the spec a
-  type 1 with a flags byte. Both are accepted; the device never sends one.
-- **Audio chunk header**: 9 bytes in 9.1.1, 13 in the spec and in 10.x
-  (Music Assistant 2.10 ships 10.2.1) (adds `send_ahead`). FLAC: told apart
-  by where the frame sync sits. Opus has none, so by byte 9: zero is
-  `send_ahead`'s top byte (any lead under 16.7s), anything else is the
-  packet's TOC, and a TOC of zero (SILK narrowband 10ms mono) is not what an
-  encoder makes of 48kHz stereo music.
-- **`supported_pair_methods`**: a list in 9.1.1, an object in the spec.
-  9.1.1 rejects the object, so the list is sent.
-- **Pairing PSK flow**: `client/pair-finalize` alone in 9.1.1; the spec puts
-  `client/pair-init` first, which 9.1.1 rejects as out of sequence.
-- **After a re-handshake** 9.1.1 re-sends `server/hello` and waits for a new
-  `client/hello`; the spec says neither is re-sent. The device answers one if
-  it comes, and says nothing else (no `client/time`) from the start of the
-  exchange until the `server/activate` that ends it — a stray message there
-  fails the pairing.
-- **`available: false`** means "an external source has the speaker" to 9.1.1,
-  which ungroups the client. The spec also says never to report `true` before
-  the clock converges. Both hold by delaying the first `client/state` until it
-  has (~0.4s, inside 9.1.1's 5s allowance).
-- **Delay field**: `static_delay_ms` / `set_static_delay` in 9.1.1,
-  `output_delay_ms` / `set_output_delay` in the spec. Both commands accepted.
+- **`client/hello`**: `supported_pair_methods` is an object,
+  `{"pairing_psk": {}}`; `player@v1_support` carries no `supported_commands`.
+- **`client/state`**: the delay is `output_delay_ms` alone, and
+  `supported_commands` (the list a server reads) is `volume`, `mute`,
+  `set_output_delay`, without `set_output_delay` on an unpaired session once
+  the Echo holds a pairing record. A command not on the list is ignored.
+- **Pairing PSK flow**: `client/pair-init` (with `pairing_index`), then
+  `client/pair-finalize`, without waiting in between.
+- **`available`** is never reported before the clock converges: the first
+  `client/state` waits until it has (~0.4s).
+
+Still accepted from a 9.1.1-era server, since each can be told apart and
+costs nothing: fragments as type bytes 2/3 (the spec's is type 1 with a flags
+byte; the device never sends one), and a `server/hello` re-sent after a
+re-handshake (answered; nothing else is said from the start of that exchange
+until its `server/activate`).
+
+The audio chunk header is read as the spec's 13 bytes only. aiosendspin sends
+the 9-byte one only to a client whose hello is on the old wire, which the
+device's no longer is. The device used to guess the length from the payload,
+and for Opus the guess failed once a chunk was sent 16.78s or more ahead.
 
 When Music Assistant moves to a newer aiosendspin, re-run the interop harness
-against it first: the list-shaped `supported_pair_methods` and the pairing
-sequence are the two that cannot be sent both ways.
+against it first (`device/tools/sendspin_interop/run.sh <version>`).
 
 ### 6.5 What is not yet known
 
@@ -329,7 +330,7 @@ sequence are the two that cannot be sent both ways.
   unexplained.
 - **Sync against another brand's player.** Every Echo shares the same fixed
   DAC latency, so Echoes agree with each other; another player needs
-  `static_delay_ms` set by ear.
+  `output_delay_ms` set by ear.
 
 ---
 
@@ -389,7 +390,7 @@ sequence are the two that cannot be sent both ways.
 1. **Voice is never attenuated by the duck.** Only the music plane carries
    `duckTarget`.
 2. **A voice turn never flushes the music plane** (F4 above).
-3. **The mixer saturates, never wraps** (`mix_test.go:149` pins this).
+3. **The mixer saturates, never wraps** (`TestMixSaturatesRatherThanWrapping` in `mix_test.go` pins this).
 4. **Playback completion comes from the device**, not from a duration estimate.
 5. **`speaker_busy` is released in a `finally`.** [today]
 6. **Frame types are direction-scoped.** `0x04`/`0x05` are not free to reuse.

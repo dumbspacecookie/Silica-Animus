@@ -45,8 +45,20 @@ def put_voice_frame(device: em_device.Device, chunk: bytes) -> None:
             pass
 
 
+def _drain_queue(q: asyncio.Queue) -> int:
+    drained = 0
+    while not q.empty():
+        try:
+            q.get_nowait()
+            drained += 1
+        except asyncio.QueueEmpty:
+            break
+    return drained
+
+
 async def run_voice_locked(device: em_device.Device, trigger_label: str = "unknown",
-                            is_wakeword: bool = False, session: int | None = None):
+                            is_wakeword: bool = False, session: int | None = None,
+                            follow_up_timeout: int | None = None):
     """
     session: the private-listening session this turn listens on
     (docs/listening.md), or None for a turn fed by the stream or by a bounded
@@ -59,20 +71,11 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
     parsing trigger_label (which is a free-form string meant for logging/
     trace display, not a control-flow key) so a future change to the label
     format can't silently change behaviour here.
+
+    follow_up_timeout: seconds to wait for speech when this turn answers a
+    question Home Assistant opened with; None keeps the usual 5.
     """
-    drained = 0
-    while not device.mic_queue.empty():
-        try:
-            device.mic_queue.get_nowait()
-            drained += 1
-        except asyncio.QueueEmpty:
-            break
-    while not device.voice_queue.empty():
-        try:
-            device.voice_queue.get_nowait()
-            drained += 1
-        except asyncio.QueueEmpty:
-            break
+    drained = _drain_queue(device.mic_queue) + _drain_queue(device.voice_queue)
     if drained:
         log.info(f"[{device.device_id}] Voice turn: drained {drained} stale frames")
     if session is not None:
@@ -175,6 +178,7 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                         em_leds.leds_spin_green(device, stop_spin)
                     )
                 meter_refresh_task = None
+                meter_on = None
                 if device.led_anim_capable:
                     # Playback ring: throb with the response's live audio
                     # level (device-side "meter" pattern, RMS measured at
@@ -216,7 +220,9 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                             _refresh_meter_dead_man()
                         )
 
-                    pcm_chunks = em_playback.meter_at_playback_start(pcm_chunks, _meter_on)
+                    # The wrapper is applied by the playback itself, after it
+                    # has registered this playback's start waiter (#203).
+                    meter_on = _meter_on
 
                 if device.private_listening:
                     # Defensive, for a turn that reached TTS without an end
@@ -259,7 +265,7 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
 
                 try:
                     return await em_playback.run_streaming_post_turn_playback(
-                        device, pcm_chunks
+                        device, pcm_chunks, on_start=meter_on
                     )
                 finally:
                     if meter_refresh_task is not None:
@@ -309,6 +315,7 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                         on_thinking=on_thinking_esphome,
                         post_turn_play=post_turn_play_esphome,
                         trigger_label=turn_label,
+                        follow_up_timeout=follow_up_timeout,
                         preroll_discard=preroll_discard,
                     )
                 finally:
@@ -378,6 +385,7 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                     await em_leds.leds_listening(device)
                     await em_device.push_device_state(device)
                     turn_label      = "barge-in"
+                    follow_up_timeout = None
                     # A barge-in the Echo heard itself opened a session
                     # (_private_barge), which starts after the wake word.
                     preroll_discard = em_listen.tail_discard(
@@ -406,9 +414,11 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                             private=device.private_listening,
                             enabled=device.wake_word_enabled):
                         await device.mic_stop()
-                        await device.mic_start_turn()
+                        follow_up_timeout = await device.mic_start_follow_up(
+                            device.follow_up_s)
                     else:
                         await device.mic_start()
+                        follow_up_timeout = device.follow_up_s
                     # Wake sound (#1095): the mic is open for an answer, with no wake word said.
                     if getattr(device, "wake_sound", False) and device.wake_cue_capable:
                         await device.play_cue("wake")
@@ -419,13 +429,7 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
                     # device preroll ring will fix this properly later.
                     # Drain stale frames accumulated during TTS playback
                     # before the next turn begins — same as post-wake drain.
-                    drained = 0
-                    while not device.voice_queue.empty():
-                        try:
-                            device.voice_queue.get_nowait()
-                            drained += 1
-                        except asyncio.QueueEmpty:
-                            break
+                    drained = _drain_queue(device.voice_queue)
                     if drained:
                         log.debug(f"[{device.device_id}] Continuation: drained {drained} stale frames")
                     # Re-arm listening state for the follow-up turn.
@@ -454,13 +458,7 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
         # Draining here, while oww_paused is still set, ensures voice_queue is
         # empty before routing flips. The post-turn drain in wake_word_listener
         # (after _run_voice_locked returns) becomes a belt-and-braces no-op.
-        _drained = 0
-        while not device.voice_queue.empty():
-            try:
-                device.voice_queue.get_nowait()
-                _drained += 1
-            except asyncio.QueueEmpty:
-                break
+        _drained = _drain_queue(device.voice_queue)
         if _drained:
             log.info(
                 f"[{device.device_id}] oww_paused drain: "

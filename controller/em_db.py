@@ -56,6 +56,10 @@ DEFAULT_DEVICE_CONFIG = {
     # first, because the ring is the only other sign the Echo is listening.
     "wakeSound":        False,
     "wakeSoundLevel":   "medium",   # quiet / medium / loud, played by the Echo
+    # followUpTimeoutS: how long the Echo waits for an answer to begin when
+    # Home Assistant asks a follow-up question (#1400), 1-15. Sent with each
+    # follow-up's mic_start, so a wake or a button press keeps its 5 seconds.
+    "followUpTimeoutS": 5,
     # Physical-button volume preview (#637). On by default, matching Alexa's
     # familiar feedback and giving a useful level reference while idle.
     "volumeButtonSound": True,
@@ -200,6 +204,8 @@ DEFAULT_DEVICE_CONFIG = {
     # Controller-side only, read per turn; the device ignores the key.
     "streamReply":      False,
     "owwModel":         "hey_jarvis_v0.1",
+    "owwModel2":        "",   # a second wake word (#112); "" is one word
+    "owwThreshold2":    0.5,  # its bar, resolved like owwThreshold's (em_wake_bar)
     # Multi-device wake SUPPRESSION window (ms), not a wait. The first
     # device to detect answers immediately; any other device detecting
     # within this window stands down. 0 disables. Costs no latency to
@@ -297,11 +303,12 @@ DEFAULT_DEVICE_CONFIG = {
     "limiterEnabled":   True,
     "limiterThreshold": -1.0,
     "limiterRelease":   150,
-    # LED ring scene (controller-side rendering — see em_scenes.py).
-    # ledListenColor/ledThinkColor only apply when ledScene is "custom".
+    # LED ring (em_scenes.py). Listen/Think colours apply only to "custom";
+    # ledFestive makes the idle ring a slow, dim red/green chase.
     "ledScene":         "standard",
     "ledListenColor":   "#00b400",
     "ledThinkColor":    "#00c800",
+    "ledFestive":       False,
     # Opt-in accessibility feedback for volume changes made from HA, the
     # dashboard, automations, or another remote source. Physical buttons show
     # the cyan arc regardless; mute and boot restore stay silent.
@@ -365,6 +372,11 @@ DEFAULT_DEVICE_CONFIG = {
     # (em_config_sections.DEVICE_KEYS), written by POST /api/devices/{id}/ssh.
     "sshEnabled": False,
     "sshAuthorizedKeys": "",
+    # wakeClipUpload: a privately listening Echo also sends the ~2 s before each
+    # of its own wakes (em_wake_clip). Per Echo and never fleet, like SSH. Not
+    # wakeClipCapture: someone who turned that on while streaming must not start
+    # sending pre-wake audio by updating.
+    "wakeClipUpload": False,
     # controllerEndpoints: addresses an Echo dials before mDNS, in order —
     # [{host, port, tlsPort}]. Fleet-only (em_config_sections.FLEET_KEYS);
     # delivered as a file, not by the config push (em_endpoints). Empty =
@@ -911,8 +923,8 @@ MIGRATIONS: list[str] = [
     # collapsed to the same address and Home Assistant treated two Echoes as
     # one, overwriting the first (#212, found by @lennart24 in #217):
     #
-    #     G090LF9920110C9K -> 090F9920110C9 -> 90:F9:92:01:10:C9
-    #     G090LF9920110C9R -> 090F9920110C9 -> 90:F9:92:01:10:C9
+    #     G090LF5E6F7A8B9X -> 090F5E6F7A8B9 -> 90:F5:E6:F7:A8:B9
+    #     G090LF5E6F7A8B9Y -> 090F5E6F7A8B9 -> 90:F5:E6:F7:A8:B9
     #
     # And because it was a function, changing it to fix that would have
     # changed EVERY device's identity, orphaning every HA device row and the
@@ -2011,17 +2023,17 @@ def _clamp_wake_threshold(config: dict, where: str) -> dict:
     explicitly because it is a subclass of int in Python, so True would
     otherwise clamp to a plausible-looking 0.975.
     """
-    value = config.get("owwThreshold")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return config
-    if value <= OWW_THRESHOLD_MAX:
-        return config
-    log.warning(
-        f"[db] {where}: owwThreshold {value} cannot fire — openwakeword's "
-        f"score never reaches 1.0 and the comparison is >=. Storing "
-        f"{OWW_THRESHOLD_MAX}."
-    )
-    return {**config, "owwThreshold": OWW_THRESHOLD_MAX}
+    for key in ("owwThreshold", "owwThreshold2"):  # the second word's too (#112)
+        value = config.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= OWW_THRESHOLD_MAX:
+            continue
+        log.warning(
+            f"[db] {where}: {key} {value} cannot fire — openwakeword's "
+            f"score never reaches 1.0 and the comparison is >=. Storing "
+            f"{OWW_THRESHOLD_MAX}."
+        )
+        config = {**config, key: OWW_THRESHOLD_MAX}
+    return config
 
 
 def _clamp_wake_sample_minimum(config: dict, where: str) -> dict:

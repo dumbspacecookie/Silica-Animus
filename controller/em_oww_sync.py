@@ -27,6 +27,7 @@ import em_ota
 import em_shadow
 import em_shell
 import em_state
+import em_wake_bar
 
 log = logging.getLogger("echomuse.api")
 
@@ -73,10 +74,19 @@ def wanted_models(device_id: str) -> list[str]:
     """
     cfg = db.get_effective_device_config(device_id) or {}
     model = (cfg.get("owwModel") or "").strip()
-    return [model] if model else []
+    # The second wake word (#112) is required too, never evictable: an Echo
+    # missing it scores only the first, silently to whoever picked it.
+    model2 = (cfg.get("owwModel2") or "").strip()
+    return list(dict.fromkeys(m for m in (model, model2) if m))
 
 
-def hold_back_model(live, effective: dict):
+# The Device attribute holding what each model key was last sent as.
+LIVE_ATTR = {"owwModel": "oww_model", "owwModel2": "oww_model2"}
+# What the dashboard log calls each word (#112).
+WORD_NAME = {"owwModel": "wake word", "owwModel2": "second wake word"}
+
+
+def hold_back_model(live, effective: dict, key: str = "owwModel"):
     """
     Keep a NEW wake word off a device until it has the model for it.
 
@@ -106,8 +116,9 @@ def hold_back_model(live, effective: dict):
     in the same save that changes the wake word would otherwise slip through
     on the strength of the old mode being "off".
     """
-    new_model = (effective.get("owwModel") or "").strip()
-    if not new_model or new_model == live.oww_model:
+    new_model = (effective.get(key) or "").strip()
+    current = getattr(live, LIVE_ATTR[key], "")
+    if not new_model or new_model == current:
         return effective, None
     if not live.oww_shadow_capable:
         return effective, None
@@ -120,11 +131,11 @@ def hold_back_model(live, effective: dict):
         return effective, None
 
     held = dict(effective)
-    held["owwModel"] = live.oww_model
+    held[key] = current
     return held, new_model
 
 
-async def install_then_switch(device_id: str, model: str) -> None:
+async def install_then_switch(device_id: str, model: str, key: str = "owwModel") -> None:
     """
     Install a wake word classifier, then move the device onto it.
 
@@ -143,7 +154,7 @@ async def install_then_switch(device_id: str, model: str) -> None:
 
     await em_events.push_log(
         device_id, "info", "controller",
-        f"Installing wake word model {model} before switching to it"
+        f"Installing {WORD_NAME[key]} model {model} before switching to it"
     )
     try:
         result = await sync(live, device_id)
@@ -161,32 +172,34 @@ async def install_then_switch(device_id: str, model: str) -> None:
         # saying loudly, and better than a device that hears nothing.
         await em_events.push_log(
             device_id, "error", "controller",
-            f"Could not install wake word model {model} "
+            f"Could not install {WORD_NAME[key]} model {model} "
             f"({result.get('error')}) — this device is still using "
-            f"{live.oww_model}"
+            f"{getattr(live, LIVE_ATTR[key]) or 'one wake word'}"
         )
         log.error(f"[api] [{device_id}] wake word switch to {model} abandoned: "
-                  f"{result.get('error')} — device left on {live.oww_model}")
+                  f"{result.get('error')} — device left on "
+                  f"{getattr(live, LIVE_ATTR[key]) or 'one wake word'}")
         return
 
     effective = await asyncio.get_event_loop().run_in_executor(
         None, db.get_effective_device_config, device_id
     )
-    if (effective.get("owwModel") or "").strip() != model:
+    if (effective.get(key) or "").strip() != model:
         # Changed again while the push was running; that save owns the
         # outcome and has its own install task.
         log.info(f"[api] [{device_id}] wake word changed again during install "
                  f"— dropping the switch to {model}")
         return
 
-    await live.send_control({"type": "config", **em_config_types.well_typed(device_id, effective)})
-    live.oww_model = model
-    await em_esphome.update_oww_model(device_id, model)
+    await live.send_control({"type": "config", **em_wake_bar.apply(em_config_types.well_typed(device_id, effective))})
+    setattr(live, LIVE_ATTR[key], model)
+    if key == "owwModel":
+        await em_esphome.update_oww_model(device_id, model)
     await em_events.push_log(
         device_id, "info", "controller",
-        f"Wake word model {model} installed — device switched"
+        f"{WORD_NAME[key].capitalize()} model {model} installed — device switched"
     )
-    log.info(f"[api] [{device_id}] wake word switched to {model} after install")
+    log.info(f"[api] [{device_id}] {WORD_NAME[key]} switched to {model} after install")
 
 
 async def push_config(device_id: str, live) -> None:
@@ -200,7 +213,7 @@ async def push_config(device_id: str, live) -> None:
     effective = await loop.run_in_executor(
         None, db.get_effective_device_config, device_id
     )
-    await live.send_control({"type": "config", **em_config_types.well_typed(device_id, effective)})
+    await live.send_control({"type": "config", **em_wake_bar.apply(em_config_types.well_typed(device_id, effective))})
 
 
 async def reconcile(device_id: str, live) -> bool:
@@ -246,7 +259,8 @@ async def reconcile(device_id: str, live) -> bool:
         return True
     mode_off = em_shadow.normalise_mode(effective.get("owwOnDevice")) == em_shadow.MODE_OFF
 
-    desired, _ = em_oww_assets.desired_assets(wanted_models(device_id))
+    words = wanted_models(device_id)
+    desired, _ = em_oww_assets.desired_assets(words)
     try:
         state = await device_state(live)
     except Exception as e:
@@ -306,9 +320,19 @@ async def reconcile(device_id: str, live) -> bool:
     # (the mechanism install_then_switch relies on), or the streaming
     # embedding model, which a running scorer otherwise only picks up at the
     # next restart (#893).
-    stream_arrived = em_oww_assets.STREAM_NAME in (result.get("pushed") or [])
-    if action == "deaf" or stream_arrived:
-        await live.send_control({"type": "config", **em_config_types.well_typed(device_id, effective)})
+    pushed = set(result.get("pushed") or [])
+    stream_arrived = em_oww_assets.STREAM_NAME in pushed
+    # A scorer that failed to start is retried only on a config push, and the
+    # selected classifier being present ("repair", not "deaf") says nothing
+    # about whether the runtime it loads was (#1355).
+    scorer_arrived = bool(pushed & em_oww_assets.SCORER_NAMES)
+    # Either chosen word, not just the first: "deaf" is about the first alone,
+    # so a second word installed here stayed unloaded until the next save.
+    # desired lists the chosen words' classifiers ahead of the stock ones.
+    chosen = [a.name for a in desired if a.kind == "classifier"][:len(words)]
+    word_arrived = bool(pushed & set(chosen))
+    if action == "deaf" or stream_arrived or scorer_arrived or word_arrived:
+        await live.send_control({"type": "config", **em_wake_bar.apply(em_config_types.well_typed(device_id, effective))})
     if action == "deaf":
         await em_events.push_log(
             device_id, "info", "controller",
@@ -410,7 +434,8 @@ async def _sync_locked(live, device_id: str, progress=None) -> dict:
         res = await em_shell.run(live, (
             f'GOT=$(busybox md5sum {part} | busybox cut -d" " -f1); '
             f'if [ "$GOT" = "{asset.md5}" ]; then mv {part} {dest} && '
-            f'chmod 644 {dest} && echo OK; else rm -f {part}; echo "BAD:$GOT"; fi'
+            f'chmod 644 {dest} && {em_shell.FLUSH} && echo OK; '
+            f'else rm -f {part}; echo "BAD:$GOT"; fi'
         ), timeout=120.0)
         if "OK" not in res:
             await say("error", f"{asset.name} verify failed ({res.strip() or 'no output'})")

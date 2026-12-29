@@ -14,7 +14,7 @@
 # without re-checking train.py's import.
 
 # Pinned by the multi-arch index digest; Dependabot moves it with the tag.
-FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
 ARG GPU=0
 
@@ -27,6 +27,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # packages for it; these are Intel's release debs for compute-runtime
 # 26.40.40196.8 and what its release notes pair it with, by hash (the
 # compute-runtime three match Intel's ww40.sum).
+# The debs are fetched into /tmp and installed from there inside the xpu
+# branch only; WORKDIR would move every later RUN (DL3003). The pipe only
+# feeds the hashes to `sha256sum -c`, whose status is the one that counts
+# (DL4006). The commands stay as they are: the forge's pins must not move.
+# hadolint ignore=DL3003,DL4006
 RUN if [ "$GPU" = "xpu" ]; then \
         cd /tmp \
         && for u in \
@@ -76,7 +81,7 @@ RUN git clone https://github.com/dscripka/openWakeWord /opt/openwakeword \
     && pip install --no-cache-dir -e /opt/openwakeword \
     # Upstream bug: --convert_to_tflite defaults to the STRING "False", which
     # is truthy — without this patch every --train_model run ends by importing
-    # tensorflow (not installed here; we ship ONNX only) and crashing.
+    # tensorflow (not in this env; the TFLite copy is made in /opt/tflite) and crashing.
     && sed -i 's/if args.convert_to_tflite:/if args.convert_to_tflite is True:/' \
          /opt/openwakeword/openwakeword/train.py
 
@@ -142,7 +147,17 @@ RUN if [ "$GPU" = "xpu" ]; then \
         done; \
     fi && rm /tmp/patch_xpu.py
 
-COPY forge.py model_metadata.py google_tts.py forge_web.py forge_progress.py piper_voices.py config.template.yml /opt/forge/
+# TFLite export (#1298, tflite_export.py) gets its own venv: TensorFlow wants
+# numpy 2 and a newer protobuf than the training pins above can take, and
+# nothing in the training path may move for it. CPU TensorFlow in every
+# variant (the classifier converts in seconds); on arm64 the plain
+# `tensorflow` wheel is the CPU build, `tensorflow-cpu` is amd64-only.
+RUN python -m venv /opt/tflite \
+    && case "$(dpkg --print-architecture)" in amd64) tf=tensorflow-cpu ;; *) tf=tensorflow ;; esac \
+    && /opt/tflite/bin/pip install --no-cache-dir "$tf==2.22.0" onnx==1.17.0 onnxruntime==1.23.2 \
+    && /opt/tflite/bin/python -c "import tensorflow as tf, onnx, onnxruntime; print('tflite venv: tensorflow', tf.__version__)"
+
+COPY forge.py model_metadata.py wakeend_templates.py google_tts.py forge_web.py forge_progress.py piper_voices.py tflite_export.py training.template.yml /opt/forge/
 COPY static/ /opt/forge/static/
 
 WORKDIR /data

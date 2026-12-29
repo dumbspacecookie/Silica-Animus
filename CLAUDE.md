@@ -165,7 +165,7 @@ own wake word fires, then only until end of speech; "On the controller"
 
 Any device/controller pairing can occur in the field (`tests/test_capabilities.py`):
 
-- **Negotiate by capability, never by version string.** The register message lists them (`internal/client/control.go`, `capabilities()`): `mic`, `speaker`, `leds`, `led_anim`, `buttons`, `oww_shadow`, `oww_trigger`, `button_hold`, `audio_mix`, `aec_hw_ref`, `oww_local_only`, `output_chain`, `wake_cue`, `volume_cue`, `remote_volume_arc`, `response_level`, `stock_sound`, `wake_mic`, `pairing`, `sendspin`, `ble_connect`, `wake_word_off`, `ambient_light` only when the sensor is readable, `thermal` only when the kernel exposes a thermal zone, and `ssh` only when the image carries tinysshd. A UI control whose feature is missing is **disabled with the reason**. `oww_shadow` (scores) and `oww_trigger` (acts) must stay two; without `audio_mix` keep the pause/resume path. When a capability cannot be proven at registration, report the runtime state separately (`aec_hw_ref` vs `aecRef` on stats) and gate UI on that.
+- **Negotiate by capability, never by version string.** The register message lists them (`internal/client/control.go`, `capabilities()`): `mic`, `speaker`, `leds`, `led_anim`, `buttons`, `oww_shadow`, `oww_trigger`, `button_hold`, `audio_mix`, `aec_hw_ref`, `oww_local_only`, `output_chain`, `wake_cue`, `volume_cue`, `remote_volume_arc`, `response_level`, `stock_sound`, `wake_mic`, `pairing`, `sendspin`, `identify_ring`, `playback_start`, `ble_connect`, `wake_clip`, `wake_word_off`, `wake_word_2`, `ambient_light` only when the sensor is readable, `thermal` only when the kernel exposes a thermal zone, and `ssh` only when the image carries tinysshd. A UI control whose feature is missing is **disabled with the reason**. `oww_shadow` (scores) and `oww_trigger` (acts) must stay two; without `audio_mix` keep the pause/resume path. When a capability cannot be proven at registration, report the runtime state separately (`aec_hw_ref` vs `aecRef` on stats) and gate UI on that.
 - **Both ways**: the `ack` carries the controller's `features`. Adding a message is safe unnegotiated; MOVING one never is — the new path is silently discarded.
 - **A static boot property rides REGISTER, not the stats tick, and is persisted** — its consumer (`em_reconcile.on_connect`) runs before the first tick. `base_os` (schema v21): absence means Android for payload gating, but must NOT disable a control.
 - The controller sets the device clock via `time_ms` on the `ack`, stepped only past 30s; no NTP on the device.
@@ -187,7 +187,9 @@ tested on a new database and on ones the released code built
 `controller/tools/make_db_fixture.py`): replaying old migrations seeds today's
 defaults, so it is neither. **Before any EA or GA tag, run
 `tools/uat/rig.py up` on the image being tagged**: it applies the baseline,
-which is a fleet save on a new database (`run_controls.py` needs an Echo).
+which is a fleet save on a new database (`run_controls.py` needs an Echo),
+**and `tools/uat/flash_idle.py` on an idle Echo of each base**: a fault that
+only writes flash shows in no other check.
 
 **UAT gates GA, not EA**: full run (`tools/uat`, `docs/uat-results/<GA>.md`)
 on FireOS 5, emOS 32-bit and emOS 64-bit; a point release gets targeted
@@ -204,7 +206,10 @@ main as its own PR, bench-checked on the UAT rig before tagging; main's
 **Pipeline hygiene**: actions pinned by SHA, runners by release (never
 `-latest`), base images by digest (`tests/test_workflow_pins.py`); workflows
 default to `permissions: contents: read`; release workflows refuse a tag that
-is not a version; the apt layer is keyed on the ISO week (`APT_SNAPSHOT`).
+is not a version; the apt layer is keyed on the ISO week (`APT_SNAPSHOT`);
+**every file the controller image downloads is sha256-checked** (inline, or
+`controller/build-downloads.sha256`, which also refuses unlisted files;
+`tests/test_build_downloads.py`).
 Nothing checks build attestations before OTA yet.
 
 **The release workflow re-tags `:sha-<short>`, it does not build**, and refuses
@@ -280,11 +285,21 @@ cd emos/init && cc -O2 -o /tmp/serialcheck serialcheck.c && /tmp/serialcheck
 cd emos/init && cc -O2 -o /tmp/trialcheck trialcheck.c && /tmp/trialcheck
 cd emos/init && cc -O2 -o /tmp/devcheck devcheck.c && /tmp/devcheck
 cd emos/init && cc -O2 -o /tmp/sshcheck sshcheck.c && /tmp/sshcheck
+cd emos/init && cc -O2 -o /tmp/dhcpcheck dhcpcheck.c && /tmp/dhcpcheck
 sh emos/device/em-wifi-check.sh
 ```
 
 CI runs both suites, `go vet`, a headless-Chromium walk of every dashboard tab
 (`uat/`), and `test_design_tokens.py` for CSS the browser drops silently.
+
+**Any change to a user-facing page (README.md, docs/) gets a rendering check
+before it merges** (Wil, 2026-12-06): `python3 docs/screens/gh_preview.py
+<page>` renders it through GitHub's own Markdown API and screenshots it; look
+at every slice. github.com sizes each table from its own content, so a page
+that reads fine as source can render uneven. Pages follow
+`docs/style-guide.md` (wording and GitHub layout), and
+`tests/test_docs_layout.py` holds the styled pages (`STYLED`) to the rules a
+script can check; add a page to `STYLED` once it has been through the guide.
 
 **A source guard finds code through `tests/_sources.py`** (`MODULES`,
 `find_def`, `code_only`), never by reading one file by name — else moved code

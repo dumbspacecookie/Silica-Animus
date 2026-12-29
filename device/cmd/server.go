@@ -233,7 +233,7 @@ func main() {
 			s.StopAnim()
 			s.SetLEDs(leds, listening)
 		},
-		func(lockMic bool) {
+		func(lockMic bool, timeout time.Duration) {
 			if s.IsMuted() {
 				// Mute is device-sovereign — the physical button cannot be
 				// overridden remotely. Refuse the controller's mic_start.
@@ -247,7 +247,7 @@ func main() {
 				!dataClient.TurnStreamActive() {
 				dataClient.StopMic()
 			}
-			dataClient.StartMic(lockMic)
+			dataClient.StartMicWithTimeout(lockMic, timeout)
 		},
 		func() {
 			// Under private listening the wake stream sends nothing, and it
@@ -265,6 +265,10 @@ func main() {
 					if !s.IsMuted() {
 						dataClient.StartMic(false)
 					}
+				} else {
+					// The data plane is down: the turn must not come back
+					// with it.
+					dataClient.DropTurnIntent()
 				}
 				return
 			}
@@ -305,6 +309,7 @@ func main() {
 	})
 	dataClient.OnListenEnd(func(e listen.End) {
 		localDuck.Cancel()
+		s.ClearProvisional()
 		controlClient.SendListenEnd(e.Session, string(e.Reason))
 	})
 
@@ -317,6 +322,13 @@ func main() {
 			return
 		}
 		s.StartAnim(spec)
+	})
+
+	dataClient.SetPlaybackAudible(func(hold time.Duration) bool {
+		return pcmSpeaker.VoiceAudible(hold) || pcmSpeaker.MusicAudible(hold)
+	})
+	dataClient.SetOpusTurns(func() bool {
+		return controlClient.HasFeature(client.FeatureOpusTurns)
 	})
 
 	// BLE proxy scanner — passive scan over /dev/stpbt, batches forwarded to
@@ -484,6 +496,9 @@ func main() {
 	go pcmSpeaker.WatchJackRouting(ctx)
 
 	controlClient.OnDisconnected(func() {
+		// A turn stream belongs to the controller that started it; the next
+		// data connection restores the wake stream, never the turn.
+		dataClient.DropTurnIntent()
 		// A Bluetooth link's results have nowhere to go now, and a
 		// controller that comes back starts from no links.
 		bleBridge.DropAll()
@@ -707,6 +722,14 @@ func main() {
 		}
 		controlClient.SendPlaybackStats(st.Periods, st.Underruns, st, barge)
 	})
+
+	// The START of that stream (#203): the first period the speaker actually
+	// writes to ALSA, so the controller's Speaking tile and playback meter
+	// ring key off the device rather than estimating from the first period
+	// they put on the socket — an estimate that leads the speaker by up to
+	// the prime window. Only firmware announcing `playback_start` sends it,
+	// and the controller only listens on that capability.
+	pcmSpeaker.OnPlaybackStart(controlClient.SendPlaybackStarted)
 
 	// WiFi change — the executor owns the whole switch/rollback sequence
 	// (internal/wifi); the reconnect gate polls IsConnected. The outcome
@@ -1300,11 +1323,11 @@ func applyAecConfig(canceller *aec.Canceller, dataClient *client.DataClient) {
 // perpetually warming up.
 var shadowState struct {
 	mode    string
-	model   string
 	lastErr string
-	// streamSig is the streaming embedding file the running scorer was
-	// built beside (shadow.StreamFileSig), so one installed later is noticed.
-	streamSig string
+	// built is the words and files the running scorer, its taps and the
+	// wake-end templates were read from, so a file installed or replaced
+	// later is noticed.
+	built shadow.Built
 }
 
 // applyShadowConfig starts, stops or re-points on-device wake word scoring from
@@ -1320,29 +1343,40 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 	snap := config.Get().Snapshot()
 	mode, model := snap.OwwOnDevice, snap.OwwModel
 	threshold := float32(snap.OwwThreshold)
+	model2, threshold2 := "", float32(0)
+	if snap.OwwModel2 != nil {
+		model2 = *snap.OwwModel2
+	}
+	if threshold2 = float32(snap.OwwThreshold2); threshold2 <= 0 {
+		threshold2 = threshold
+	}
 
 	if mode == config.OnDeviceOff {
 		if dc.ShadowScorer() != nil {
 			dc.SetShadowScorer(nil)
+			dc.SetWakeEnd(nil)
+			dc.SetWakeEnd2(nil)
 			log.Printf("[shadow] on-device wake word disabled")
 		}
-		shadowState.mode, shadowState.model, shadowState.lastErr = mode, model, ""
+		shadowState.mode, shadowState.lastErr = mode, ""
 		return
 	}
 
-	// Already running for this model: thresholds and the mode change live.
-	// Unless the streaming embedding model has appeared or changed since the
-	// scorer was built (#893): the controller installs it after connect and
-	// then pushes the config, and this is where that takes effect.
-	streamSig := shadow.StreamFileSig()
-	if sc := dc.ShadowScorer(); sc != nil && shadowState.model == model &&
-		shadowState.streamSig == streamSig {
+	// Already running for these words and files: thresholds and the mode
+	// change live. The controller installs a file (the streaming embedding,
+	// #893; a second word, #112; a re-trained model under its old name,
+	// #1444) and then pushes the config, and this is where that takes effect.
+	files := shadow.CurrentFiles(model, model2)
+	if sc := dc.ShadowScorer(); sc != nil && !shadowState.built.Stale(files) {
 		sc.SetThreshold(threshold)
+		sc.SetThreshold2(threshold2)
 		sc.SetMinFrames(snap.OwwMinFrames)
 		if snap.BargeInEnabled != nil && *snap.BargeInEnabled && spk != nil {
 			sc.SetBargeThreshold(float32(snap.BargeInThreshold), speakerPlaying(spk))
+			sc.SetReplyAudible(replyAudible(spk))
 		} else {
 			sc.SetBargeThreshold(0, nil)
+			sc.SetReplyAudible(nil)
 		}
 		syncReplyTaps(dc, cc, spk, srv, model, threshold, false)
 		if shadowState.mode != mode {
@@ -1356,8 +1390,9 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 	// between "shadow" and "on" costs nothing: the scorer is identical in
 	// both and rebuilding it would reload a 12MB runtime and open a fresh
 	// ~1.28s not-ready window every time someone changed their mind.
-	sc, err := shadow.Open(model, threshold, func(score, crossed float32, at time.Time) {
-		onWakeCrossing(cc, dc, spk, srv, score, crossed, at)
+	words := [2]string{model, model2}
+	sc, err := shadow.Open(model, model2, threshold, func(word int, score, crossed float32, at time.Time) {
+		onWakeCrossing(cc, dc, spk, srv, words[word], word, score, crossed, at)
 	})
 	if err != nil {
 		if msg := err.Error(); msg != shadowState.lastErr {
@@ -1365,23 +1400,34 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 			log.Printf("[shadow] not started: %v", err)
 		}
 		dc.SetShadowScorer(nil)
-		shadowState.mode, shadowState.model = mode, model
+		dc.SetWakeEnd(nil)
+		dc.SetWakeEnd2(nil)
+		shadowState.mode = mode
 		return
 	}
+	sc.SetThreshold2(threshold2)
 	sc.SetMinFrames(snap.OwwMinFrames)
 	// Mirror the controller's barge-in behaviour: while the speaker is
 	// streaming its wake bar drops to bargeInThreshold, and a device scoring
 	// against the normal threshold would disagree on every barge-in.
 	if snap.BargeInEnabled != nil && *snap.BargeInEnabled && spk != nil {
 		sc.SetBargeThreshold(float32(snap.BargeInThreshold), speakerPlaying(spk))
+		sc.SetReplyAudible(replyAudible(spk))
 	}
 	if spk != nil && benchScorer != nil {
 		benchScorer(sc, spk)
 	}
 	dc.SetShadowScorer(sc)
+	dc.SetWakeEnd(openWakeEnd(model))
+	if sc.HasSecond() {
+		dc.SetWakeEnd2(openWakeEnd(model2))
+	} else {
+		dc.SetWakeEnd2(nil)
+		// Not loaded, so its file arriving is a change.
+		files.Classifier2 = ""
+	}
 	syncReplyTaps(dc, cc, spk, srv, model, threshold, true)
-	shadowState.mode, shadowState.model, shadowState.lastErr = mode, model, ""
-	shadowState.streamSig = streamSig
+	shadowState.mode, shadowState.lastErr, shadowState.built = mode, "", files
 	bargeNote := "barge-in off"
 	if snap.BargeInEnabled != nil && *snap.BargeInEnabled {
 		bargeNote = fmt.Sprintf("barge-in bar %.2f", snap.BargeInThreshold)
@@ -1412,6 +1458,7 @@ func syncReplyTaps(dc *client.DataClient, cc *client.ControlClient, spk *speaker
 		sc.SetMinFrames(snap.OwwMinFrames)
 		// Fed only while a reply plays, so always at the barge bar.
 		sc.SetBargeThreshold(bar, func() bool { return true })
+		sc.SetReplyAudible(func() bool { return true })
 	}
 	if have := dc.TapScorers(); !rebuild && len(have) == n {
 		for _, sc := range have {
@@ -1421,8 +1468,10 @@ func syncReplyTaps(dc *client.DataClient, cc *client.ControlClient, spk *speaker
 	}
 	var scs []*shadow.Scorer
 	for i := 0; i < n; i++ {
-		sc, err := shadow.Open(model, threshold, func(score, crossed float32, at time.Time) {
-			onWakeCrossing(cc, dc, spk, srv, score, crossed, at)
+		// First word only until a second classifier per tap is measured on
+		// the Dot 2's CPU (#112).
+		sc, err := shadow.Open(model, "", threshold, func(_ int, score, crossed float32, at time.Time) {
+			onWakeCrossing(cc, dc, spk, srv, model, 0, score, crossed, at)
 		})
 		if err != nil {
 			log.Printf("[taps] scorer %d not started: %v", i, err)
@@ -1458,6 +1507,12 @@ func speakerPlaying(spk *speaker.PcmSpeaker) func() bool {
 	return func() bool {
 		return spk.VoiceAudible(wakeword.ScoreSpan) || spk.MusicAudible(wakeword.ScoreSpan)
 	}
+}
+
+// replyAudible is when the scorer applies the reply rules whatever the two
+// thresholds are: the voice plane only, never music (shadow.barsLocked).
+func replyAudible(spk *speaker.PcmSpeaker) func() bool {
+	return func() bool { return spk.VoiceAudible(wakeword.ScoreSpan) }
 }
 
 // benchScorer instruments a newly opened scorer; set only in bench builds
@@ -1540,8 +1595,14 @@ const speakerRate = 48000
 // localDuck is set in main before any wake can cross.
 var localDuck *speaker.LocalDuck
 
+// wakeName is the word in a log line (#112): a stock name as it is, a custom
+// model's file name without its directory or extension.
+func wakeName(model string) string {
+	return strings.TrimSuffix(filepath.Base(model), ".onnx")
+}
+
 func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
-	spk *speaker.PcmSpeaker, srv *server.Server,
+	spk *speaker.PcmSpeaker, srv *server.Server, model string, word int,
 	score, crossed float32, at time.Time) {
 	ageMs := time.Since(at).Milliseconds()
 	if config.Get().Snapshot().OwwOnDevice != config.OnDeviceOn {
@@ -1564,12 +1625,12 @@ func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 	var session uint32
 	if dc.ListenState() == client.ListenLocal {
 		var ok bool
-		session, ok = dc.OpenListen(at)
+		session, ok = dc.OpenListen(at, word)
 		if !ok {
-			log.Printf("[listen] wake %.3f inside open session %d — ignored", score, session)
+			log.Printf("[listen] wake %.3f (%s) inside open session %d — ignored", score, wakeName(model), session)
 			return
 		}
-		log.Printf("[listen] wake %.3f opened session %d", score, session)
+		log.Printf("[listen] wake %.3f (%s) opened session %d", score, wakeName(model), session)
 	}
 	// #263: light the listening ring NOW, from the one place that already
 	// knows the wake happened. The crossing used to travel to the controller
@@ -1586,7 +1647,7 @@ func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 		if raw := config.Get().Snapshot().ListeningAnim; len(raw) > 0 {
 			var spec server.AnimSpec
 			if err := json.Unmarshal(raw, &spec); err == nil && spec.Pattern != "" {
-				srv.StartAnim(spec)
+				srv.StartProvisional(spec)
 			}
 		}
 	}
@@ -1607,7 +1668,7 @@ func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 	if ok {
 		lv = &client.WakeLevel{Level: level, Peak: peak}
 	}
-	cc.SendOwwWake(score, crossed, at, session, dc.ListenFloor(), barge, lv)
+	cc.SendOwwWake(model, score, crossed, at, session, dc.ListenFloor(), barge, lv)
 }
 
 // syncListenState resolves what the device does with its wake stream and
@@ -1623,8 +1684,12 @@ func syncListenState(dc *client.DataClient, cc *client.ControlClient, force bool
 		dc.ShadowScorer() != nil,
 		shadowState.lastErr,
 	)
-	if dc.SetListenState(state) || force {
-		if err := cc.SendListenState(state, reason); err != nil {
+	changed := dc.SetListenState(state)
+	clips := dc.SetWakeClips(snap.WakeClipUpload != nil && *snap.WakeClipUpload &&
+		state == client.ListenLocal &&
+		cc.HasFeature(client.FeatureWakeClip))
+	if changed || clips || force {
+		if err := cc.SendListenState(state, reason, dc.WakeClips()); err != nil {
 			log.Printf("[listen] could not report state %s: %v", state, err)
 		}
 	}

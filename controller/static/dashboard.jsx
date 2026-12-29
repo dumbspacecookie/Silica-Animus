@@ -45,8 +45,39 @@ function isIngress() {
   return document.baseURI.includes('/hassio_ingress/');
 }
 
+// The commands for the setup our docs publish, which names its compose file:
+// without -f, compose looks for docker-compose.yml and finds nothing.
+const CTRL_UPDATE_COMMAND = 'docker compose -f docker-compose.deploy.yml pull\n'
+  + 'docker compose -f docker-compose.deploy.yml up -d';
+
 // Why WebUSB is unavailable, or null when it is fine.
 //
+// The emOS console's USB identity: emos/init/init.c sets idVendor 1949 and
+// idProduct 2007 on every board. Filtering Web Serial's picker on it leaves
+// the Echo alone instead of every port the computer has (32 ttyS entries on
+// a typical x86 Linux box, #1346). `showAll` is the way out if a browser or
+// OS reports the IDs differently and the filtered picker comes up empty.
+const EMOS_CONSOLE_USB = { usbVendorId: 0x1949, usbProductId: 0x2007 };
+
+function serialPickerOptions(showAll) {
+  return showAll ? {} : { filters: [EMOS_CONSOLE_USB] };
+}
+
+// WebUSB will not claim an interface another program holds; webadb turns
+// Chrome's NetworkError into "already in used by another program". After an
+// unlock that program is nearly always the adb server, which keeps running
+// (#1346). null for any other failure, which keeps its own message.
+function usbClaimHint(e) {
+  const msg = String((e && e.message) || e || '');
+  const cause = e && e.cause;
+  if (/already in used? by another program|unable to claim/i.test(msg)
+      || (e && e.name === 'NetworkError') || (cause && cause.name === 'NetworkError')) {
+    return 'Another program holds the Echo\u2019s USB connection, usually an adb server '
+      + 'left running from the unlock. Run `adb kill-server` on this computer and connect again.';
+  }
+  return null;
+}
+
 // WebUSB needs a secure context and no amount of code changes that, so this
 // exists only to say so BEFORE somebody unboxes a device — it used to surface
 // at the first click of Connect, with a cable already in their hand.
@@ -191,11 +222,64 @@ const API = {
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 // owwModel display label: stock names ("hey_jarvis_v0.1") and custom model
-// file paths ("/app/data/oww_models/hey_clara.onnx") both prettify.
+// file paths ("/app/data/oww_models/hey_clara.onnx") both prettify, in the
+// Config picker's casing ("Hey Jarvis", "Hey Clara").
 function wwModelLabel(v) {
   if (!v) return '—';
   if (v.endsWith('.onnx')) v = v.split('/').pop().replace(/\.onnx$/, '');
-  return v.replace(/_v[\d.]+$/, '').replace(/_/g, ' ');
+  return v.replace(/_v[\d.]+$/, '').replace(/_/g, ' ')
+    .replace(/\b[a-z]/g, c => c.toUpperCase());
+}
+
+// The two wake word slots (#112) as one decision: the keys to write when a
+// tile is asked to take slot 1 or 2, or null when it cannot. A word already in
+// the other slot swaps with it (each slot's sensitivity moves with its word);
+// asking slot 2 for its own word clears it; a word that says the same phrase
+// as the other slot is refused, as the controller refuses the pair
+// (em_device_config.validate_wake_words). Word 1 is never left empty.
+function wakePhrase(v) { return wwModelLabel(v).toLowerCase(); }
+function assignWakeSlot(config, value, slot) {
+  const one = config.owwModel || '', two = config.owwModel2 || '';
+  const swap = { owwModel: two, owwModel2: one,
+                 owwThreshold: config.owwThreshold2 ?? 0.5, owwThreshold2: config.owwThreshold ?? 0.5 };
+  if (slot === 1) {
+    if (value === one) return {};
+    if (value === two) return swap;
+    if (two && wakePhrase(value) === wakePhrase(two)) return null;
+    return { owwModel: value };
+  }
+  if (value === two) return { owwModel2: '' };
+  if (value === one) return two ? swap : null;
+  if (wakePhrase(value) === wakePhrase(one)) return null;
+  return { owwModel2: value };
+}
+
+// The wake bar an Echo is sent: em_wake_bar.effective, mirrored. A stored
+// owwThreshold other than the seed 0.5 is someone's choice and wins; else the
+// model's recommended_threshold (forge metadata, from /api/oww_models); else 0.5.
+// word 1 is the second wake word (#112): owwThreshold2 against owwModel2.
+const WAKE_SEED = 0.5, WAKE_BAR_MAX = 0.975;
+function wakeBar(cfg, models, word = 0) {
+  const [tk, mk] = word ? ['owwThreshold2', 'owwModel2'] : ['owwThreshold', 'owwModel'];
+  const stored = typeof cfg?.[tk] === 'number' ? cfg[tk] : WAKE_SEED;
+  const m = (models || []).find(x => x.path === cfg?.[mk]);
+  const rec = typeof m?.recommended_threshold === 'number'
+    ? Math.min(m.recommended_threshold, WAKE_BAR_MAX) : null;
+  if (stored !== WAKE_SEED) return { value: stored, source: 'set', rec };
+  if (rec != null) return { value: rec, source: 'model', rec };
+  return { value: stored, source: 'default', rec };
+}
+
+// Custom wake models in the controller's data volume, with each one's
+// recommended bar. Admin-only endpoint: the list stays empty otherwise.
+function useWakeModels() {
+  const [models, setModels] = useState([]);
+  const reload = useCallback(async () => {
+    try { setModels((await API.get('/api/oww_models')).models || []); }
+    catch (e) { /* endpoint requires auth; list just stays empty */ }
+  }, []);
+  useEffect(() => { reload(); }, [reload]);
+  return [models, reload];
 }
 
 function uptime(s) {
@@ -1313,6 +1397,9 @@ function TurnObservability({ turns, deviceId, deviceLabel, recordingsOn, nearMis
   // scrollable box so a long history never scrolls the stat tiles (or the
   // rest of the tab) out of view.
   const recent = turns.slice().reverse();
+  // Which word woke each turn (#112): a column only once the list holds
+  // turns from more than one, so a one-word Echo's rows are unchanged.
+  const showWord = new Set(recent.map(t => t.wake_model).filter(Boolean)).size > 1;
   const scale = Math.max(3000, ...recent.map(t => turnSegments(t).shown));
 
   return (
@@ -1371,6 +1458,11 @@ function TurnObservability({ turns, deviceId, deviceLabel, recordingsOn, nearMis
                   ))}
                 </div>
                 <span style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: 'var(--text2)', width: 34, flexShrink: 0 }}>{fmtS(seg.shown)}</span>
+                {showWord && (
+                  <span title={t.wake_model || 'not a wake word'} style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: 'var(--text2)', ..._ROW_TEXT, flex: '0 0 12ch' }}>
+                    {t.wake_model ? wwModelLabel(t.wake_model) : ''}
+                  </span>
+                )}
                 <span style={{ fontFamily: mono, fontSize: 'var(--fs-2xs)', textTransform: 'uppercase', letterSpacing: 'var(--tracking-label)', width: '18ch', whiteSpace: 'nowrap', flexShrink: 0, color: failed ? 'var(--warn)' : 'var(--ok)' }}>
                   {t.outcome === 'ok' ? 'ok' : (t.outcome || '?').replace(/_/g, ' ')}
                 </span>
@@ -1400,7 +1492,7 @@ function TurnObservability({ turns, deviceId, deviceLabel, recordingsOn, nearMis
               <div style={{ marginTop: 'var(--space-5)', background: 'var(--hairline)', border: '1px solid var(--track)', borderRadius: 'var(--radius-md)', padding: 'var(--space-4) var(--space-6)', fontFamily: mono, fontSize: 'var(--fs-sm)', color: 'var(--text2)', lineHeight: 1.7 }}>
                 <span style={{ color: 'var(--muted)' }}>{t.trigger}</span>
                 {' · '}listening {fmtS(seg.listen)} · transcribe {fmtS(seg.transcribe)} · respond {fmtS(seg.respond)} · total {fmtS(Math.max(t.total_ms, 0))}
-                {t.wake_model ? <><br/>wake {t.wake_model.replace(/\.[a-z]+$/, '').split('/').pop()} score {t.wake_score?.toFixed(3)} (thr {t.wake_threshold?.toFixed(2)}) · noise floor {t.noise_floor?.toFixed(4)}</> : null}
+                {t.wake_model ? <><br/>wake {wwModelLabel(t.wake_model)} score {t.wake_score?.toFixed(3)} (thr {t.wake_threshold?.toFixed(2)}) · noise floor {t.noise_floor?.toFixed(4)}</> : null}
                 {t.underruns != null ? <>{t.wake_model ? ' · ' : <br/>}underruns <span style={{ color: t.underruns > 0 ? 'var(--warn)' : 'inherit' }}>{t.underruns}</span></> : null}
                 {t.stt_text ? <><br/>“{t.stt_text.length > 90 ? t.stt_text.slice(0, 90) + '…' : t.stt_text}”</> : null}
               </div>
@@ -1420,7 +1512,7 @@ function TurnObservability({ turns, deviceId, deviceLabel, recordingsOn, nearMis
 // device drops off while it switches, and the outcome arrives as a
 // device_update event carrying device.wifi.{pending,last_result}.
 
-function ConnectivityTab({ device, row }) {
+function ConnectivityTab({ device, row, isAdmin }) {
   const [networks, setNetworks]   = useState(null);   // null = never scanned
   const [scanning, setScanning]   = useState(false);
   const [scanError, setScanError] = useState('');
@@ -1513,6 +1605,7 @@ function ConnectivityTab({ device, row }) {
           {!s && <div style={{ fontFamily:mono, fontSize:'var(--fs-xs)', color:'var(--muted)', marginTop:'var(--space-4)' }}>waiting for device stats…</div>}
         </Panel>
 
+        {isAdmin ? (
         <Panel label="Visible networks">
           <div style={{ display:'flex', alignItems:'center', gap:'var(--space-5)', marginBottom:'var(--space-4)' }}>
             <Pill small disabled={scanning || !device.connected || busy} onClick={doScan}>
@@ -1537,8 +1630,16 @@ function ConnectivityTab({ device, row }) {
             </div>
           )}
         </Panel>
+        ) : (
+          /* The scan and switch routes are admin-only (em_routes_devices),
+             so a non-admin sees why instead of buttons the server refuses. */
+          <Panel label="Change network">
+            <div style={{ fontFamily:mono, fontSize:'var(--fs-sm)', color:'var(--muted)' }}>Changing this Echo's WiFi needs an admin account.</div>
+          </Panel>
+        )}
       </div>
 
+      {isAdmin && (
       <Panel label="Change network">
         <div style={{ fontFamily:mono, fontSize:'var(--fs-sm)', color:'var(--muted)', marginBottom:'var(--space-6)' }}>
           The device applies the change itself and rolls back automatically if the new network doesn't
@@ -1580,6 +1681,7 @@ function ConnectivityTab({ device, row }) {
           <div style={{ fontFamily:mono, fontSize:'var(--fs-sm)', color:'var(--warn)', marginTop:'var(--space-4)' }}>Device offline — connect it before changing networks.</div>
         )}
       </Panel>
+      )}
     </div>
   );
 }
@@ -1588,6 +1690,7 @@ function ConnectivityTab({ device, row }) {
 
 function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDeviceConfigChange }) {
   const [tab, setTab] = useState(() => device.approved ? 'status' : 'approve');
+  const [wakeModels] = useWakeModels();
   // Seed from the EFFECTIVE config, not the raw stored one — see
   // effectiveConfig(). A migrated row's stored dict is not the truth.
   const [config, setConfig] = useState(() => effectiveConfig(globalConfig, device));
@@ -1886,7 +1989,19 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
       }
 
       setPushLog(l => [...l, 'Deploying…']);
-      const res = await API.post(`/api/devices/${device.device_id}/update`, { upload_token: up.upload_token, force });
+      let res;
+      try {
+        res = await API.post(`/api/devices/${device.device_id}/update`, { upload_token: up.upload_token, force });
+      } catch (e) {
+        // The server refuses a downgrade without force; ask, as for a re-flash.
+        if (e.error !== 'ahead_of_release') throw e;
+        if (!confirm(`${device.label || device.device_id} runs ${device.firmware_ver}, newer than ${up.version}.\n\nDowngrade it anyway?`)) {
+          setPushLog(l => [...l, 'Cancelled — device runs a newer build.']);
+          setPushing(false);
+          return;
+        }
+        res = await API.post(`/api/devices/${device.device_id}/update`, { upload_token: up.upload_token, force: true });
+      }
       // The picker has done its job — the bytes are on the controller and the
       // deploy is running from the upload token, not from this File handle.
       // Leaving the filename sitting there invites a second Deploy click on a
@@ -2021,6 +2136,8 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
   }
 
   async function doRollback() {
+    const name = device.label || device.device_id;
+    if (!confirm(`Roll ${name} back to ${device.firmware_previous}?\n\nThe Echo restarts on that version and is offline for about a minute.`)) return;
     setPushing(true); setPushLog([`Rolling back to ${device.firmware_previous}…`]);
     try {
       await API.post(`/api/devices/${device.device_id}/rollback`, {});
@@ -2215,7 +2332,7 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
                   button used to be a default-weight pill reading "Approve
                   Device", which read as an acknowledgement rather than a
                   decision — say what it does, then size it like it matters. */}
-              <div style={{ marginTop: 'var(--space-12)', background: 'linear-gradient(160deg,var(--text),var(--bg))', border: '1px solid var(--border)', borderRadius: 'var(--radius-lg)', padding: 'var(--space-7) var(--space-8)' }}>
+              <div style={{ marginTop: 'var(--space-12)', background: 'linear-gradient(160deg,var(--raised),var(--surface))', border: '1px solid var(--border)', borderRadius: 'var(--radius-lg)', padding: 'var(--space-7) var(--space-8)' }}>
                 <div style={{ fontFamily: "var(--font-sans)", fontSize: 'var(--fs-base)', color: 'var(--text2)', lineHeight: 1.5, marginBottom: 'var(--space-7)' }}>
                   Approving adds this device to your fleet: it receives the fleet
                   configuration, gets a voice satellite Home Assistant can drive,
@@ -2320,7 +2437,7 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
                         in the row that describes its link rather than a new one. */}
                     {row('Link',
                          linkRow.refused
-                           ? <span title="Remove this Echo and approve it again to pair it.">{linkRow.label}</span>
+                           ? <span title="Hold the Echo's action button for 7 s, then select Approve pairing below. Delete it and approve it again only if no prompt appears.">{linkRow.label}</span>
                            : linkRow.label,
                          linkRow.color)}
                     {/* The eMMC's own wear report and how the current boot
@@ -2465,7 +2582,8 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
             const wwLabel = wwModelLabel(cfgEff.owwModel);
             return (
               <div style={{ minHeight:'100%', display:'flex', flexDirection:'column' }}>
-                <Panel label={`Voice activity — ${wwLabel} @ ${cfgEff.owwThreshold != null ? cfgEff.owwThreshold.toFixed(2) : '—'}`} style={{ flex:1 }}>
+                <Panel label={`Voice activity — ${wwLabel} @ ${wakeBar(cfgEff, wakeModels).value.toFixed(2)}`
+                  + (cfgEff.owwModel2 ? ` · ${wwModelLabel(cfgEff.owwModel2)} @ ${wakeBar(cfgEff, wakeModels, 1).value.toFixed(2)}` : '')} style={{ flex:1 }}>
                   <TurnObservability
                     turns={turns}
                     deviceId={device.device_id}
@@ -2488,7 +2606,7 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
               {/* Network (WiFi) — always per-device, kept above and visually
                   separate from the fleet-inheritable config below. */}
               <div style={{ paddingBottom: 'var(--space-12)', marginBottom: 'var(--space-12)', borderBottom: '1px solid var(--line, var(--track))' }}>
-                <ConnectivityTab device={device} row={row}/>
+                <ConnectivityTab device={device} row={row} isAdmin={isAdmin}/>
               </div>
 
               {/* Scoping summary. Each section below carries its own
@@ -2535,11 +2653,15 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
                 localCapable={!device.connected || !!device.owwLocalCapable}
                 listen={device.connected ? device.listen : null}
                 wakeCueCapable={!device.connected || !!device.wakeCueCapable}
+                followUpTimeoutCapable={!device.connected || !!device.followUpTimeoutCapable}
+                wakeWord2Capable={!device.connected || !!device.wakeWord2Capable}
                 volumeCueCapable={!device.connected || !!device.volumeCueCapable}
                 remoteVolumeArcCapable={!device.connected || !!device.remoteVolumeArcCapable}
                 responseLevelCapable={!device.connected || !!device.responseLevelCapable}
                 stockSoundCapable={device.connected && !!device.stockSoundCapable}
                 wakeMicCapable={!device.connected || !!device.wakeMicCapable}
+                board={device.board || ''}
+                androidBluetooth={device.baseOs !== 'emos'}
                 sendspinCapable={!device.connected || !!device.sendspinCapable}
                 sendspinPanel={device.connected && device.sendspinCapable
                   ? <SendspinPairing deviceId={device.device_id} status={device.sendspin} isAdmin={isAdmin}/>
@@ -2548,6 +2670,9 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
                 blePanel={device.connected && device.bleConnectCapable
                   ? <BleProxyKey deviceId={device.device_id} status={device.bleProxy} isAdmin={isAdmin}/>
                   : null}
+                wakeClipPanel={<WakeClipSwitch deviceId={device.device_id}
+                  capable={!device.connected || !!device.wakeClipCapable}
+                  on={!!(device.config || {}).wakeClipUpload} isAdmin={isAdmin}/>}
                 sshPanel={device.sshCapable
                   ? <SshAccess deviceId={device.device_id} status={device.ssh}
                       own={device.config || {}} isAdmin={isAdmin}/>
@@ -2639,6 +2764,9 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
                     {pushing && !localFile ? 'Updating…'
                       : needsUpdate ? `Update to ${release?.version || 'latest'}` : 'Up to date'}
                   </Pill>
+                  {needsUpdate && !device.connected && (
+                    <span style={{ fontSize:'var(--fs-sm)', color:'var(--warn)' }}>Echo offline — connect it to update.</span>
+                  )}
                   {device.firmware_previous && (
                     <Pill disabled={!device.connected || pushing} onClick={doRollback}>
                       Roll back to {device.firmware_previous}
@@ -2855,8 +2983,7 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
                   <div style={{ fontFamily:"var(--font-mono)", fontSize:'var(--fs-sm)', color:'var(--muted)', lineHeight:1.6, marginBottom:'var(--space-7)' }}>
                     The ONNX runtime and wake models the device needs to score
                     locally (~15MB). They are not part of the firmware, so they
-                    install separately and survive updates. Scoring only starts
-                    after a device restart.
+                    install separately and survive updates. No restart is needed.
                   </div>
                   {assets?.blocked && (
                     <div style={{ fontFamily:"var(--font-mono)", fontSize:'var(--fs-sm)', color:'var(--error)', marginBottom:'var(--space-6)' }}>
@@ -2968,7 +3095,7 @@ function Detail({ device, token, onClose, onApprove, isAdmin, globalConfig, onDe
           {/* LOGS */}
           {tab === 'logs' && (
             <div>
-              <div style={{ fontFamily: "var(--font-mono)", fontSize: 'var(--fs-xs)', color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: 'var(--tracking-heading)', marginBottom: 'var(--space-8)' }}>Device logs</div>
+              <div style={{ fontFamily: "var(--font-mono)", fontSize: 'var(--fs-xs)', color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: 'var(--tracking-heading)', marginBottom: 'var(--space-8)' }}>Device and controller logs</div>
               {logsLoading ? (
                 <div style={{ fontFamily: "var(--font-mono)", fontSize: 'var(--fs-base)', color: 'var(--muted)' }}>Loading…</div>
               ) : logs.length === 0 ? (
@@ -3206,14 +3333,21 @@ const _ADB = (() => {
         _lastUsbDevice = null;
       }
 
-      logFn('Requesting USB device — select the Echo Dot from the picker…');
+      logFn('Requesting USB device — select the Echo from the picker…');
       const usbDevice = await manager.BROWSER.requestDevice();
       if (!usbDevice) throw new Error('No device selected.');
       logFn(`Device selected: ${usbDevice.name ?? usbDevice.serial ?? 'unknown'}`);
       _lastUsbDevice = usbDevice;
 
       logFn('Opening USB connection…');
-      const connection = await usbDevice.connect();
+      let connection;
+      try {
+        connection = await usbDevice.connect();
+      } catch (e) {
+        const hint = usbClaimHint(e);
+        if (hint) throw new Error(hint);
+        throw e;
+      }
 
       logFn('Authenticating ADB…');
       // An adbd that does not know this browser's key waits forever: the Echo
@@ -3374,6 +3508,23 @@ function _bannerMode(banner) {
 }
 
 const _MODE_NAME = { twrp: 'TWRP recovery', android: 'Android' };
+
+// Whether a reconnected Echo is in the wrong mode for the step. A serial step
+// has no ADB mode: its restore reconnects in TWRP on purpose.
+function _wrongMode(want, got) {
+  return (want === 'twrp' || want === 'android') && got !== 'unknown' && got !== want;
+}
+
+// How to reach TWRP from a running FireOS. The button is only proven on the
+// Dot 2nd gen, so another board is not told to pull its power and hold one.
+function _twrpRoute(board) {
+  const cmd = 'Run `uvx firebreak@latest twrp` on the computer that unlocked the Echo';
+  if (board === 'radar' || board === 'donut')
+    return `${cmd}. If that fails, leave it plugged in and ask on our Discord.`;
+  return `${cmd}, or on an Echo Dot 2nd gen unplug it, hold + (volume up) after `
+       + 'firebreak\'s default unlock or mute after `unlock fireos5`, and plug it back '
+       + 'in with the button held until the ring changes.';
+}
 
 // The userspace a device runs, as the tile and the detail header show it.
 // FireOS native is FireOS 5 only (the FireOS flow refuses anything newer), so
@@ -4010,7 +4161,7 @@ function _wizardLogClass(msg, type) {
 // Code addresses these steps by id (_E below), never by position, so a step
 // can come or go without renumbering the runner and the panels.
 const _EMOS_STEPS = [
-  { id: 'connect_android', mode: 'android', label: 'Connect Device',    desc: 'Connect the Echo Dot via USB. It can be booted into Android or already in TWRP. Appears as "AEOBC" (Android) or "Echo" (TWRP) in the USB picker.' },
+  { id: 'connect_android', mode: 'android', label: 'Connect Device',    desc: 'Connect the Echo via USB. It can be booted into Android or already in TWRP. Appears as "AEOBC" or "AEORD" (Android) or "Echo" (TWRP) in the USB picker.' },
   { id: 'connect_twrp',    mode: 'twrp',    label: 'Connect to TWRP',   desc: 'Wait for the device to reach TWRP, then reconnect — it appears as "Echo" in the USB picker. Everything after this happens there.' },
   { id: 'escrow_boot',     mode: 'twrp',    label: 'Escrow Boot Image', desc: 'Read the stock boot partition off the device and keep a copy. This one file is both the build input and your backup if we need to roll back.' },
   { id: 'install_em',      mode: 'twrp',    label: 'Install EchoMuse',  desc: 'Push the server binary, startup script and TLS credentials to /data, which survives the boot-partition write.' },
@@ -4199,7 +4350,7 @@ function _md5Hex(bytes) {
 // busybox at all, while a device with a root component added may well have
 // both. So neither form can be assumed and both have to be tried.
 //
-// Measured 2026-09-13 on G090LF99305515LE, TWRP 3.7.0_9-0, stock FireOS 6:
+// Measured 2026-09-13 on G090LF1A2B3C4D5E, TWRP 3.7.0_9-0, stock FireOS 6:
 // `busybox md5sum` exits 127 and produces an empty string, which surfaced as
 // "start_server.sh reads unreadable" on a device whose script was installed
 // perfectly. The transfer was fine; the CHECK could not run.
@@ -4233,7 +4384,7 @@ async function deviceTools(c) {
   // FireOS 6 recovery has it compiled OUT: the command exits with
   // "dd: conv option disabled" having written nothing at all, which on a
   // partition write reads as 180MB/s and a read-back that still holds the old
-  // image. Measured 2026-09-13 on G090LF99305515LE; the device was never
+  // image. Measured 2026-09-13 on G090LF1A2B3C4D5E; the device was never
   // modified, because a dd that refuses its arguments does nothing.
   //
   // Asked with a one-byte write to a temp file rather than by parsing a
@@ -4269,6 +4420,85 @@ function _downloadBytes(bytes, filename) {
   a.href = url; a.download = filename;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+// Whose escrowed boot image is this (#1345). Two Dots of one model on one
+// FireOS build escrow byte-identical images, so the md5 alone named both files
+// the same and the browser saved the second as "(1)". The serial's last four
+// tell a person which Echo a file came from; em_escrow on the controller is
+// what actually stops a restore writing another Echo's image.
+const _SERIAL_RE = /^[A-Za-z0-9]{6,32}$/;
+
+function escrowFileName(prefix, serial, md5) {
+  const tag = _SERIAL_RE.test(serial || '') ? `${serial.slice(-4).toUpperCase()}-` : '';
+  return `${prefix}-${tag}${md5.slice(0, 8)}.img`;
+}
+
+// The parts of a v0 boot header that belong to the board, not the build:
+// where LK loads the kernel and tags, the page size, and the `bootopt=` that
+// kaeru reads to pick the kernel's width (an emOS image keeps all four from
+// the stock image it was built from, em_emos_build). Product name is empty in
+// every vendor image read so far (donut, radar), so it cannot help.
+function bootHeaderShape(bytes) {
+  if (!bytes || bytes.length < 576) return null;
+  if (new TextDecoder().decode(bytes.slice(0, 8)) !== 'ANDROID!') return null;
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const cmd = new TextDecoder().decode(bytes.slice(64, 576)).split('\0')[0];
+  const opt = cmd.match(/(?:^|\s)bootopt=(\S+)/);
+  return { kernelAddr: v.getUint32(12, true), tagsAddr: v.getUint32(32, true),
+           pageSize: v.getUint32(36, true), bootopt: opt ? opt[1] : '' };
+}
+
+function sameBootShape(a, b) {
+  return !!a && !!b && a.kernelAddr === b.kernelAddr && a.tagsAddr === b.tagsAddr
+    && a.pageSize === b.pageSize && a.bootopt === b.bootopt;
+}
+
+// May a restore write, and what is the operator told? Pure, so the cases are
+// tested (escrow_restore.test.mjs).
+//   source 'session': the bytes this page escrowed; refused only when the
+//     Echo now connected is not the one they were read from.
+//   source 'file': the controller's record decides (em_escrow.check). match
+//     writes; foreign is refused with no override (Wil 2026-12-11) — `dd` from
+//     TWRP stays for someone sure of an odd case. With no record, a header
+//     that does not match the partition is refused, one that does is asked.
+// -> { write, confirm: text to ask or null, refuse: text or null }
+function decideRestore(i) {
+  const four = s => (s ? s.slice(-4).toUpperCase() : null);
+  const dev = four(i.deviceSerial);
+  const byHand = `\n\nIf you are certain, it can be written by hand from a TWRP shell:\n`
+    + `  dd if=<the .img> of=${i.target || '<boot partition>'}`;
+  if (i.source === 'session') {
+    if (i.sessionSerial && i.deviceSerial && i.sessionSerial !== i.deviceSerial) {
+      return { write: false, confirm: null,
+        refuse: `The image this page escrowed came from Echo ${four(i.sessionSerial)}, and the `
+          + `Echo connected now is ${dev}. Nothing has been written. Connect `
+          + `${four(i.sessionSerial)}, or choose this Echo's own file.` };
+    }
+    return { write: true, confirm: null, refuse: null };
+  }
+  const verdict = i.check && i.check.verdict;
+  const owner = i.check && i.check.owner;
+  if (verdict === 'match') return { write: true, confirm: null, refuse: null };
+  if (verdict === 'foreign') {
+    return { write: false, confirm: null,
+      refuse: `That file was not escrowed from Echo ${dev}`
+        + (owner ? `; this controller escrowed it from Echo ${owner}.` : '.')
+        + ` Nothing has been written. Choose the file whose name carries ${dev}.` + byHand };
+  }
+  if (i.fileShape && i.partShape && !sameBootShape(i.fileShape, i.partShape)) {
+    return { write: false, confirm: null,
+      refuse: 'That image was made for a different board: its kernel address, page size or '
+        + `bootopt differ from what is on ${i.target || 'the boot partition'} now. `
+        + 'Nothing has been written.' + byHand };
+  }
+  return { write: false, refuse: null,
+    confirm: `This controller has no record of escrowing that file from Echo ${dev || '(serial unreadable)'}`
+      + (owner ? `. It escrowed the same bytes from Echo ${owner}, which is right for this `
+               + 'Echo only if both are the same model on the same FireOS build' : '')
+      + '. ' + (i.partShape ? 'Its header matches this Echo\'s boot partition. '
+                            : 'The boot partition\'s header could not be read to compare. ')
+      + 'The wrong image can leave the Echo unable to start. Write it?' };
 }
 
 // The emOS USB console, over Web Serial.
@@ -4503,6 +4733,9 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
   const [provBoard, setProvBoard] = useState('');
   const [initFile, setInitFile]     = useState(null);
   const [emosConsole, setEmosConsole] = useState(null);
+  // After a filtered serial picker was cancelled, the next one lists every
+  // port (serialPickerOptions).
+  const serialShowAll = useRef(false);
   const [wifiSsid, setWifiSsid] = useState('');
   const [wifiPsk, setWifiPsk]   = useState('');
   const [wifiNetworks, setWifiNetworks] = useState([]);
@@ -4887,13 +5120,27 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
       const u = await c.shell(
         'P=""; for u in /sys/block/mmcblk0/mmcblk0p*/uevent; do '
         + 'grep -qx "PARTNAME=lk_a" "$u" 2>/dev/null && { d=${u%/uevent}; P="/dev/block/${d##*/}"; }; done; '
-        + 'echo "LK=$([ -n "$P" ] && dd if="$P" bs=8 count=1 2>/dev/null | od -An -tx1 | tr -d \' \\n\')"; '
+        + 'echo "LKDEV=$P"; '
         + 'echo "TWRP=$(getprop ro.twrp.version)"; '
         + 'echo "TWRPLOG=$(grep -m1 -o \'Starting TWRP [0-9][^ ]*\' /tmp/recovery.log 2>/dev/null)"; '
         + 'echo _UNLOCKCHK');
       if (u.includes('_UNLOCKCHK')) {
         const pick = k => ((u.match(new RegExp('^' + k + '=(.*)$', 'm')) || [])[1] || '').trim();
-        lk   = pick('LK');
+        // lk_a's first eight bytes are pulled and decoded in the browser, the
+        // way the emOS donor check reads them: TWRP 3.2.3's BusyBox od has no
+        // -A, so no `od` may run on the device here (#903).
+        const lkDev = pick('LKDEV');
+        // Nothing but a partition node may reach the `dd` shell line.
+        if (/^\/dev\/block\/mmcblk0p\d+$/.test(lkDev)) {
+          await c.shell(`dd if=${lkDev} of=/tmp/em_lk.bin bs=8 count=1 2>/dev/null`);
+          const e = await c.pull('/tmp/em_lk.bin');
+          await c.shell('rm -f /tmp/em_lk.bin');
+          // pull() is `cat`, so a failed dd comes back as error text; keep
+          // only bytes that open with the MTK image magic.
+          const h = e && e.length >= 8
+            ? [...e.subarray(0, 8)].map(b => b.toString(16).padStart(2, '0')).join('') : '';
+          if (h.startsWith('88168858')) lk = h;
+        }
         twrp = pick('TWRP') || pick('TWRPLOG').replace(/^Starting TWRP /, '');
       }
       addLog(`Unlock check: TWRP ${twrp || 'unknown'}, lk_a ${lk || 'unreadable'}`);
@@ -5920,9 +6167,11 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
     // index this flow hardcodes. emosRef/emosTarget are the restore's inputs in
     // both flows.
     const md5 = await _md5Hex(bootImg);
-    setEmosRef({ bytes: bootImg, md5, target: boot.target });
+    const serial = await _readSerial(c);
+    setEmosRef({ bytes: bootImg, md5, target: boot.target, serial });
     setEmosTarget(boot.target);
-    _downloadBytes(bootImg, `echomuse-boot-before-patch-${md5.slice(0, 8)}.img`);
+    _downloadBytes(bootImg, escrowFileName('echomuse-boot-before-patch', serial, md5));
+    await _recordEscrow(serial, md5, bootImg.length, 'before-patch');
     addLog(`Escrowed ${boot.target} as it is now, md5 ${md5}. A copy has been downloaded `
          + 'to your computer. KEEP IT — from TWRP it puts this partition back as it was.', 'warn');
 
@@ -6128,14 +6377,12 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
       // against Android, or the reverse.
       const want = STEP_MODE[step];
       const got  = _bannerMode(c.banner);
-      if (want && got !== 'unknown' && got !== want) {
+      if (_wrongMode(want, got)) {
         addLog(`Reconnected in ${_MODE_NAME[got]}, but this step needs ${_MODE_NAME[want]} `
              + `(banner "${c.banner}").`, 'error');
         addLog('Pulling the cable powers the Dot off, and a cold boot comes up in Android.', 'warn');
         if (want === 'twrp') {
-          addLog('To reach TWRP: unplug, hold mute or + (volume up), and plug back '
-               + 'in with it held until the ring changes. Which button depends on '
-               + 'your amonet version — R0rt1z2\'s XDA thread has it.', 'warn');
+          addLog(`To reach TWRP: ${_twrpRoute(provBoard)}`, 'warn');
         }
       }
     } catch (e) {
@@ -7354,9 +7601,11 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
         + 'to install EchoMuse — tried the fstab entry, TWRP\'s own mount, and '
         + 'the userdata partition directly as ext4 and f2fs. Nothing has been '
         + 'written and the device is still in TWRP.\n\n'
-        + 'A userdata partition that mounts nowhere usually needs reformatting: '
-        + 'TWRP\'s Wipe → Format Data, which ERASES everything on /data. If you '
-        + 'would rather not, attach the three lines above to a GitHub issue.');
+        + 'The unlock can leave this partition blank, and FireOS formats it on '
+        + 'its first start. Restart the Echo without holding a button, leave it '
+        + 'ten minutes, then run the wizard again. If this comes back, attach '
+        + 'the lines above to a GitHub issue before you format anything: that '
+        + 'ERASES everything on /data.');
     }
     addLog(`  /data mounted`);
 
@@ -7374,7 +7623,7 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
     // whether the binary or its interpreter is the thing missing. That made a
     // failed first attempt hand the retry a broken shim, which then SKIPPED
     // this whole block and reported the environment ready (measured on
-    // G090LF99207711NF, 2026-09-06: step 3 green, every su in step 4 dead).
+    // G090LF3C4D5E6F7A, 2026-09-06: step 3 green, every su in step 4 dead).
     let suUid = (await c.shell('su -c "id -u" 2>&1')).trim();
     if (suUid !== '0') {
       addLog('  no working su in recovery — installing a shim (everything here is already root)');
@@ -7655,13 +7904,15 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
     }
     const md5 = await _md5Hex(ref);
     addLog(`Escrowed ${(ref.length / 1024 / 1024).toFixed(1)} MB, md5 ${md5}`, 'ok');
-    setEmosRef({ bytes: ref, md5, target: refDev });
+    const serial = await _readSerial(c);
+    setEmosRef({ bytes: ref, md5, target: refDev, serial });
+    await _recordEscrow(serial, md5, ref.length, 'stock');
 
     // Handed to the operator as a file as well as held in the page. The copy
     // in the browser is the convenient one; the one on their disk is the one
     // that survives this tab being closed, and it is the ten-second undo for
     // everything after this point.
-    _downloadBytes(ref, `echomuse-stock-boot-${md5.slice(0, 8)}.img`);
+    _downloadBytes(ref, escrowFileName('echomuse-stock-boot', serial, md5));
     addLog('A copy has been downloaded to your computer. KEEP IT — it is both '
          + 'the build input and the recovery image. Restoring it takes about '
          + 'ten seconds and leaves /data untouched.', 'warn');
@@ -7673,7 +7924,7 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
   // reached the add-on at all (measured 2026-09-06).
   //
   // Four little-endian u32s at fixed offsets, verified against real headers off
-  // G090LF9920110C95 and G090LF99207711NF. This is NOT a second copy of
+  // G090LF2B3C4D5E6F and G090LF3C4D5E6F7A. This is NOT a second copy of
   // split_reference(): that goes on to parse the MTK wrapper and split the DTBs,
   // and everything it reads lives inside the region computed here. It also
   // validates what it is given, so a wrong answer here fails loudly on the next
@@ -8232,6 +8483,38 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
          + 'everything installed on /data alone.', 'warn');
   }
 
+  // The Echo's serial: the key em_escrow files an escrow under. TWRP sets
+  // ro.serialno from the bootloader's androidboot.serialno; the cmdline is
+  // read directly when it does not. null when none reads clean.
+  async function _readSerial(c) {
+    for (const cmd of ['getprop ro.serialno', 'getprop ro.boot.serialno']) {
+      const s = ((await c.shell(cmd)) || '').trim();
+      if (_SERIAL_RE.test(s)) return s;
+    }
+    const m = ((await c.shell('cat /proc/cmdline')) || '').match(/androidboot\.serialno=([A-Za-z0-9]{6,32})/);
+    return m ? m[1] : null;
+  }
+
+  // Tell the controller whose image was just escrowed (em_escrow). Never
+  // blocks the run: without a record a restore from the file asks first.
+  async function _recordEscrow(serial, md5, size, kind) {
+    const fallback = 'a restore from the downloaded file will ask before writing it.';
+    if (!serial) {
+      addLog(`Could not read the serial, so whose image this is was not recorded; ${fallback}`, 'warn');
+      return;
+    }
+    try {
+      const r = await fetch(ingressPath('/api/provision/escrow_record'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ serial, md5, size, kind }),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    } catch (e) {
+      addLog(`Could not record whose image this is (${e.message}); ${fallback}`, 'warn');
+    }
+  }
+
   // Put the device back the way it was found — which is NOT necessarily stock.
   // On a device that has been through the FireOS flow the escrow carries our
   // own permissive cmdline patch (measured 2026-09-06: slot A reads exactly
@@ -8277,6 +8560,41 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
         throw new Error(`That file does not start with "ANDROID!" `
           + `(got "${magic.replace(/[^\x20-\x7e]/g, '.')}"), so it is not a boot image. `
           + 'Nothing has been written.');
+      }
+      // Whose image is it (#1345)? An in-page escrow can be stale against a
+      // re-plugged Echo; a file can be any Echo's.
+      const deviceSerial = await _readSerial(c);
+      let check = null, fileShape = null, partShape = null;
+      if (file) {
+        if (deviceSerial) {
+          try {
+            const r = await fetch(ingressPath('/api/provision/escrow_check'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+              body: JSON.stringify({ serial: deviceSerial, md5 }),
+            });
+            if (r.ok) check = await r.json();
+            else addLog(`The controller could not say whose file this is (HTTP ${r.status}).`, 'warn');
+          } catch (e) {
+            addLog(`The controller could not say whose file this is (${e.message}).`, 'warn');
+          }
+        }
+        if (!check || check.verdict === 'no_record') {
+          fileShape = bootHeaderShape(bytes);
+          await c.shell(`dd if=${target} of=/tmp/emos_hdr.img bs=4096 count=1 2>/dev/null`);
+          try { partShape = bootHeaderShape(await c.pull('/tmp/emos_hdr.img')); } catch (_) { /* compared as unreadable */ }
+          await c.shell('rm -f /tmp/emos_hdr.img');
+        }
+      }
+      const d = decideRestore({ source: file ? 'file' : 'session', deviceSerial,
+        sessionSerial: emosRef?.serial, check, fileShape, partShape, target });
+      if (d.refuse) throw new Error(d.refuse);
+      if (d.confirm) {
+        addLog(d.confirm, 'warn');
+        if (!window.confirm(d.confirm)) {
+          addLog('Restore cancelled. Nothing has been written.', 'warn');
+          return;
+        }
       }
       addLog('── RESTORE ESCROWED BOOT IMAGE ──', 'head');
       let err = await _writeBootPartition(c, target, bytes, md5, 'escrowed image');
@@ -8329,13 +8647,17 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
 
     let port;
     try {
-      port = await navigator.serial.requestPort();
+      port = await navigator.serial.requestPort(serialPickerOptions(serialShowAll.current));
     } catch (e) {
       // Cancelled, or the picker timed out before emOS's port appeared.
       if (e?.name === 'NotFoundError') {
+        const filtered = !serialShowAll.current;
+        serialShowAll.current = true;
         throw new Error('No serial port was chosen. The port appears as "emOS" '
           + 'and only once the emOS boot starts, which is the ring beginning to '
-          + 'fill — click Connect Console again once it is there.');
+          + 'fill — click Connect Console again once it is there.'
+          + (filtered ? ' The next picker lists every serial port, in case this '
+                        + 'computer reports the Echo differently.' : ''));
       }
       throw e;
     }
@@ -8717,7 +9039,7 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
     try { await c.shell('su -c reboot'); } catch {}
     await c.close();
     setAdb(null);
-    addLog('Device rebooting. It will appear in the controller dashboard within ~30s via mDNS.', 'ok');
+    addLog('Device rebooting. It will appear in the controller dashboard within ~30s.', 'ok');
   }
 
   async function runStep(stepIdx, useLatest) {
@@ -8782,9 +9104,7 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
           `This step runs in ${_MODE_NAME[wantMode]}, but the device is in `
           + `${_MODE_NAME[gotMode]} (banner "${c.banner}"). Nothing has been run. `
           + (wantMode === 'twrp'
-              ? 'Unplug, hold mute or + (volume up), and plug back in with it held '
-                + 'until the ring changes, then Reconnect. Which button depends on '
-                + 'your amonet version — R0rt1z2\'s XDA thread has it.'
+              ? `${_twrpRoute(provBoard)} Then Reconnect.`
               : 'Reboot the device to Android and Reconnect.'));
       }
       if (isEmos) switch (STEPS[stepIdx].id) {
@@ -8978,8 +9298,8 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
         {/* Header */}
         <div style={{ background: 'linear-gradient(180deg,var(--card),var(--bg))', borderBottom: '1px solid var(--border-hard)', padding: '20px 24px 16px', boxShadow: '0 1px 0 var(--sheen) inset', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
-            <div style={{ fontFamily: "'DM Sans',sans-serif", fontSize: 22, fontWeight: 600, color: 'var(--text)', letterSpacing: '-0.02em' }}>Provision Echo Dot</div>
-            <div style={{ fontFamily: "'DM Mono',monospace", fontSize: 9, color: 'var(--muted)', letterSpacing: '0.12em', textTransform: 'uppercase', marginTop: 4 }}>Chrome/Edge only · USB-A cable · amonet-biscuit prerequisite</div>
+            <div style={{ fontFamily: "'DM Sans',sans-serif", fontSize: 22, fontWeight: 600, color: 'var(--text)', letterSpacing: '-0.02em' }}>Provision an Echo</div>
+            <div style={{ fontFamily: "'DM Mono',monospace", fontSize: 9, color: 'var(--muted)', letterSpacing: '0.12em', textTransform: 'uppercase', marginTop: 4 }}>Chrome or Edge · micro-USB data cable · unlocked Echo</div>
           </div>
           <CircleButton onClick={onClose} title="Close">×</CircleButton>
         </div>
@@ -9042,7 +9362,7 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
             {restored && (
               <div style={{ margin: '6px 0 10px', display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div style={{ fontFamily: "'DM Mono',monospace", fontSize: 11, color: 'var(--ok)', lineHeight: 1.7 }}>
-                  Device restored. Reboot it from TWRP (Reboot → System), then start the wizard again.
+                  Device restored. Unplug it and plug it back in without holding a button, and it starts the software it had before this run.
                 </div>
                 <div><Pill accent onClick={onClose}>Close</Pill></div>
               </div>
@@ -9287,26 +9607,32 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
                 <div className="em-label" style={{ marginBottom: 6 }}>The ring</div>
                 <div style={{ fontFamily: "'DM Mono',monospace", fontSize: 10, color: 'var(--text2)', lineHeight: 1.7 }}>
                   <div><strong>Blue arc growing</strong> — booting.</div>
-                  <div><strong>Two blue segments throbbing at the bottom</strong> — booted, waiting for WiFi (next step).</div>
+                  <div><strong>Two blue segments throbbing at the bottom</strong> — booted, waiting for WiFi (next step). They turn red after two minutes without WiFi. That is normal here: carry on.</div>
                   <div><strong style={{ color: 'var(--ok)' }}>Filling to the top, then white</strong> — on the network. Done.</div>
                   <div><strong style={{ color: 'var(--warn)' }}>Solid amber</strong> — restoring its last good image. Leave it.</div>
-                  <div><strong style={{ color: 'var(--warn)' }}>Red, stopped</strong> — a boot stage failed. Recoverable, below.</div>
+                  <div><strong style={{ color: 'var(--warn)' }}>One red segment partway round, not moving</strong> — a boot stage failed. Recoverable, below.</div>
                   <div><strong style={{ color: 'var(--error)' }}>One segment orbiting a full blue ring for over a minute</strong> — emOS never started. Needs you, below.</div>
                 </div>
                 {/* Kept whatever it costs in length: it asks somebody to act
                     on their own hardware, and the wrong reaction (power
                     cycling) is what makes a recoverable Echo unrecoverable. */}
                 <p style={{ fontFamily: "'DM Mono',monospace", fontSize: 10, color: 'var(--text2)', lineHeight: 1.7, margin: '10px 0 0' }}>
-                  <strong>Only two of those need you</strong> — <strong>red, stopped</strong>, or{' '}
-                  <strong>one segment orbiting a full blue ring for more than a minute</strong>.
-                  Anything else means emOS is still starting, so leave it to finish;
-                  power cycling a recoverable Echo is what turns it into a
-                  case-opening job. For either of the two: unplug it, hold{' '}
-                  <strong>mute</strong> or <strong>+</strong> (<a href="https://xdaforums.com/t/unlock-root-twrp-unbrick-amazon-echo-dot-2nd-gen-2016-biscuit.4761416/" target="_blank"
-                  rel="noreferrer">which one depends on your amonet version</a>) and plug it
-                  back in to reach TWRP, reconnect here and use{' '}
-                  <strong>Restore escrowed boot image</strong>. About ten seconds, and /data
-                  is untouched.
+                  <strong>Only two of those need you</strong> — <strong>one red segment
+                  partway round, not moving</strong>, or <strong>one segment orbiting a
+                  full blue ring for more than a minute</strong>. Anything else means emOS
+                  is still starting, so leave it to finish; power cycling a recoverable
+                  Echo is what turns it into a case-opening job.{' '}
+                  {provBoard === 'radar' || provBoard === 'donut' ? (<>
+                    For either of the two, leave it plugged in and ask on
+                    our <a href="https://discord.gg/Bb5GfuV7Sa" target="_blank" rel="noreferrer">Discord</a>.
+                  </>) : (<>
+                    For either of the two, on an Echo Dot 2nd gen: unplug it, hold{' '}
+                    <strong>+</strong> after firebreak's default unlock
+                    or <strong>mute</strong> after <strong>unlock fireos5</strong>, and plug
+                    it back in with the button held until the ring changes. Reconnect here
+                    and use <strong>Restore escrowed boot image</strong>. About ten seconds,
+                    and /data is untouched.
+                  </>)}
                 </p>
               </div>
             )}
@@ -9453,8 +9779,8 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
             {isDone && (
               <div style={{ margin: '6px 0 10px', display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div style={{ fontFamily: "'DM Mono',monospace", fontSize: 11, color: 'var(--ok)', lineHeight: 1.7 }}>
-                  Provisioning complete. The device has rebooted and will discover the controller via mDNS,
-                  appearing in the dashboard as a pending device within ~30s.
+                  Provisioning complete. The device has rebooted and will appear in the dashboard
+                  as a pending device within ~30s.
                 </div>
                 <div><Pill accent onClick={onClose}>Done</Pill></div>
               </div>
@@ -9510,15 +9836,51 @@ function ProvisionWizard({ token, onClose, knownDevices }) {
 // ─── DeviceDiagram ────────────────────────────────────────────────────────────
 // Top-down Echo Dot diagram. 0°=top (vol+ button / cable), clockwise.
 // SVG coords: x=sin(deg)*r, y=-cos(deg)*r
-// MK1=330° (-45,-78), MK2=30° (45,-78), MK3=90° (90,0),
-// MK4=150° (45,78),   MK5=210° (-45,78), MK6=270° (-90,0)
+// The microphones are the Echo's own (_micLayout).
 
-function DeviceDiagram({ activeMics, patternType }) {
-  const MIC_POS = {
-    mk1: [-45,-78], mk2: [45,-78], mk3: [90,0],
-    mk4: [45,78],   mk5: [-45,78], mk6: [-90,0],
-  };
-  const ALL = Object.keys(MIC_POS);
+// A board's edge mics in the firmware's order, as degrees clockwise from volume
+// up, and whether it has a centre one (device/pkg/board/hardware.go, held to it
+// by config_copy.test.mjs). An unknown board, and the fleet view, get the
+// seven-mic array of the Echo and the Echo Dot 2nd gen.
+function _micLayout(board) {
+  return board === 'donut'
+    ? { angles: [90, 180, 270, 0], centre: false }
+    : { angles: [330, 30, 90, 150, 210, 270], centre: true };
+}
+const _micXY = (deg) => [90 * Math.sin(deg * Math.PI / 180), -90 * Math.cos(deg * Math.PI / 180)];
+// The edge mic a fixed beam angle takes, as the firmware picks it
+// (Beamformer.nearestDirection): the nearest, and the first of two as near.
+// 180 is between MK4 and MK5 on seven mics and takes MK4; 0 takes MK1.
+function _micNearest(board, deg) {
+  const off = (a) => { const d = (deg - a + 360) % 360; return d > 180 ? 360 - d : d; };
+  const { angles } = _micLayout(board);
+  return `mk${angles.reduce((best, a, i) => off(a) < off(angles[best]) ? i : best, 0) + 1}`;
+}
+// Auto's ring: one arc per edge mic, centred on it. Every layout has a mic at 90
+// degrees, which is where an SVG circle's dashes start.
+function _micArcs(n, radius, gap) {
+  const arc = 2 * Math.PI * radius / n - gap;
+  return { strokeDasharray: `${arc} ${gap}`, transform: `rotate(${-arc / 2 / radius * 180 / Math.PI})` };
+}
+
+// Which Pickup preset a config is, or null for a beam angle set by hand under
+// Advanced. beamformingEnabled decides first: with it off the Echo never locks
+// to an edge mic, whatever the angle says (Beamformer.Lock). Its default is on,
+// here as on the Echo, so an absent value reads as Auto. Auto used to show as
+// Omni, and clicking Omni then turned it off with nothing changing on screen.
+//
+// Front is 6 o'clock and Rear 12, on the clock face the LED ring is described
+// with. They used to send 90 and 270, the mics at the action and mute buttons,
+// under a picture of the bottom and top halves. A stored 90 or 270 still means
+// that mic, so it now shows as an angle set by hand.
+function _pickupPreset(config) {
+  if ((config.beamformingEnabled ?? true) === false) return 'omni';
+  const angle = config.beamAngle ?? -1;
+  return angle < 0 ? 'auto' : angle === 180 ? 'front' : angle === 0 ? 'rear' : null;
+}
+
+function DeviceDiagram({ activeMics, patternType, board }) {
+  const { angles, centre } = _micLayout(board);
 
   return (
     <svg width="200" height="200" viewBox="-110 -110 220 220" style={{ display:'block', overflow:'visible' }}>
@@ -9547,6 +9909,9 @@ function DeviceDiagram({ activeMics, patternType }) {
       </defs>
 
       {/* Pickup pattern — behind shell */}
+      {patternType === 'auto' &&
+        <circle cx="0" cy="0" r="116" fill="rgba(64,88,120,0.07)" stroke="#405878" strokeWidth="3"
+          {..._micArcs(angles.length, 116, 20)}/>}
       {patternType === 'omni' && <>
         <circle cx="0" cy="0" r="116" fill="rgba(64,88,120,0.07)" stroke="rgba(64,88,120,0.25)" strokeWidth="5" filter="url(#dcfpg)"/>
         <circle cx="0" cy="0" r="116" fill="none" stroke="#405878" strokeWidth="1.5" strokeDasharray="5 3"/>
@@ -9595,11 +9960,14 @@ function DeviceDiagram({ activeMics, patternType }) {
       </g>
 
       {/* Centre mic */}
-      <circle cx="0" cy="0" r="2.5" fill="rgba(255,255,255,0.18)"/>
+      {!centre ? null : activeMics.includes('centre')
+        ? <circle cx="0" cy="0" r="4" fill="#4a7ab8" filter="url(#dcfmg)"/>
+        : <circle cx="0" cy="0" r="2.5" fill="rgba(255,255,255,0.18)"/>}
 
       {/* Perimeter mics */}
-      {ALL.map(id => {
-        const [cx, cy] = MIC_POS[id];
+      {angles.map((deg, i) => {
+        const id = `mk${i + 1}`;
+        const [cx, cy] = _micXY(deg);
         const active = activeMics.includes(id);
         return (
           <g key={id}>
@@ -9617,11 +9985,8 @@ function DeviceDiagram({ activeMics, patternType }) {
 }
 
 // Mini version for preset cards
-function DeviceDiagramMini({ activeMics, patternType }) {
-  const MIC_POS = {
-    mk1: [-45,-78], mk2: [45,-78], mk3: [90,0],
-    mk4: [45,78],   mk5: [-45,78], mk6: [-90,0],
-  };
+function DeviceDiagramMini({ activeMics, patternType, board }) {
+  const { angles, centre } = _micLayout(board);
   return (
     <svg width="52" height="52" viewBox="-110 -110 220 220">
       <circle cx="0" cy="0" r="108" fill="#0a0a0a"/>
@@ -9633,13 +9998,19 @@ function DeviceDiagramMini({ activeMics, patternType }) {
       <circle cx="0" cy="0" r="96" fill="none" stroke="#161616" strokeWidth="11"
         strokeDasharray="1.5 49" transform="rotate(-90)"/>
       <circle cx="0" cy="0" r="82" fill="#1a1a1a"/>
-      {patternType === 'omni' && <circle cx="0" cy="0" r="68" fill="rgba(64,88,120,0.18)" stroke="#405878" strokeWidth="2"/>}
+      {patternType === 'auto' && <circle cx="0" cy="0" r="68" fill="rgba(64,88,120,0.18)" stroke="#405878" strokeWidth="5"
+        {..._micArcs(angles.length, 68, 16)}/>}
+      {patternType === 'omni' && <>
+        <circle cx="0" cy="0" r="68" fill="rgba(64,88,120,0.18)" stroke="#405878" strokeWidth="2"/>
+        {activeMics.includes('centre') && <circle cx="0" cy="0" r="9" fill="#4a7ab8"/>}
+      </>}
       {patternType === 'front' && <path d="M-68,0 A68,68 0 0,0 68,0 Z" fill="rgba(64,88,120,0.18)" stroke="#405878" strokeWidth="2"/>}
       {patternType === 'rear'  && <path d="M-68,0 A68,68 0 0,1 68,0 Z" fill="rgba(64,88,120,0.18)" stroke="#405878" strokeWidth="2"/>}
-      {Object.entries(MIC_POS).map(([id,[cx,cy]]) => (
-        <circle key={id} cx={cx} cy={cy} r="4"
-          fill={activeMics.includes(id) ? '#4a7ab8' : '#2a2a2a'}/>
-      ))}
+      {angles.map((deg, i) => {
+        const [cx, cy] = _micXY(deg);
+        const on = activeMics.includes(`mk${i + 1}`);
+        return <circle key={i} cx={cx} cy={cy} r={on ? 9 : 4} fill={on ? '#4a7ab8' : '#2a2a2a'}/>;
+      })}
     </svg>
   );
 }
@@ -9713,9 +10084,9 @@ const STAGE_MONO = "var(--font-mono)";
 // be silently wrong.
 const CONFIG_SECTIONS = {
   "playback": ["eqBands", "eqLoudness", "duckDb", "responseLevel", "limiterEnabled", "limiterThreshold", "limiterRelease", "bassGuardEnabled", "bassGuardDb", "streamReply", "volumeButtonSound"],
-  "wakeword": ["owwModel", "owwThreshold", "owwSpeexNs", "bargeInEnabled", "bargeInThreshold", "wakeArbitrationMs", "owwOnDevice", "wakeSound", "wakeSoundLevel", "wakeClipCapture", "wakeClipMinScore", "wakeClipKeep"],
+  "wakeword": ["owwModel", "owwThreshold", "owwModel2", "owwThreshold2", "owwSpeexNs", "bargeInEnabled", "bargeInThreshold", "wakeArbitrationMs", "owwOnDevice", "wakeSound", "wakeSoundLevel", "followUpTimeoutS", "wakeClipCapture", "wakeClipMinScore", "wakeClipKeep"],
   "microphones": ["adcMicpga", "adcDigitalGain", "micGainDb", "beamformingEnabled", "beamAngle", "wakeMic", "aecEnabled", "aecDelayMs", "aecTailMs", "aecRefSource", "nsAsr", "saveUtterances"],
-  "ring": ["ledScene", "ledListenColor", "ledThinkColor", "remoteVolumeArc", "meterAttack", "meterDecay", "meterFloor", "meterGamma", "meterRef", "meterCurve"],
+  "ring": ["ledScene", "ledListenColor", "ledThinkColor", "ledFestive", "remoteVolumeArc", "meterAttack", "meterDecay", "meterFloor", "meterGamma", "meterRef", "meterCurve"],
   "advanced": ["agcEnabled", "vadThreshold", "vadSpeechMs", "vadSilenceMs", "buttonSingleTapEvent", "buttonMultiTapMs", "consolePassword", "consoleTimeoutMin", "controllerEndpoints"],
   "bluetooth": ["bleProxyEnabled", "bleProxyConnections"],
   "sendspin": ["sendspinEnabled", "sendspinUnpaired"]
@@ -9736,7 +10107,7 @@ Object.entries(CONFIG_SECTIONS).forEach(([sid, keys]) => {
 const STATE_KEYS = ['startupVolume'];
 // Mirror of em_config_sections.DEVICE_KEY_DEFAULTS — one Echo's own, never
 // the fleet's: off unless set on that Echo.
-const DEVICE_KEY_DEFAULTS = { sshEnabled: false, sshAuthorizedKeys: '' };
+const DEVICE_KEY_DEFAULTS = { sshEnabled: false, sshAuthorizedKeys: '', wakeClipUpload: false };
 
 // Effective config = fleet, with the device's own values layered over it for
 // the sections it overrides. This must FILTER rather than blind-merge
@@ -9754,6 +10125,50 @@ function effectiveConfig(globalConfig, device) {
   });
   Object.entries(DEVICE_KEY_DEFAULTS).forEach(([k, d]) => { out[k] = own[k] ?? d; });
   return out;
+}
+
+// Which approved Echoes keep their own settings for each section:
+// { sectionId: [label, ...] }. A fleet save never reaches an Echo for a
+// section it overrides, and the fleet page used to give no sign of it.
+function fleetOverrides(devices) {
+  const out = {};
+  (devices || []).forEach(d => {
+    if (!d || !d.approved) return;
+    (d.config_sections || []).forEach(sid => {
+      if (!CONFIG_SECTIONS[sid]) return;
+      (out[sid] = out[sid] || []).push(d.label || d.device_id);
+    });
+  });
+  Object.values(out).forEach(names => names.sort((a, b) => a.localeCompare(b)));
+  return out;
+}
+
+// Who, in a few words: one or two names, then a count, so a fleet where
+// many Echoes keep their own settings never turns into a list.
+function echoesPhrase(names) {
+  if (!names || !names.length) return '';
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names.length} Echoes`;
+}
+
+// One clause naming who a fleet change in a section does not reach.
+function overrideText(names) {
+  if (!names || !names.length) return '';
+  return `${echoesPhrase(names)} ${names.length === 1 ? 'has its' : 'have their'} own settings`;
+}
+
+// After a fleet save: the Echoes left unchanged, for the sections the save
+// actually changed. [] when every changed section reached everyone.
+function skippedBySave(before, after, overrides) {
+  const changed = new Set();
+  Object.keys({ ...(before || {}), ...(after || {}) }).forEach(k => {
+    const sid = KEY_SECTION[k];
+    if (sid && JSON.stringify((before || {})[k]) !== JSON.stringify((after || {})[k])) changed.add(sid);
+  });
+  const names = new Set();
+  changed.forEach(sid => (overrides[sid] || []).forEach(n => names.add(n)));
+  return [...names].sort((a, b) => a.localeCompare(b));
 }
 
 // ScopeToggle — per-stage Fleet/Device switch. Shown only on a device's
@@ -9852,7 +10267,8 @@ function onDeviceMode(config) {
 // private unless the Echo said so: `streams === null` is "not known yet".
 function listenStatusText(listen) {
   switch (listen.state) {
-    case 'local':      return 'Now: listening privately — nothing leaves this Echo until it hears the wake word';
+    case 'local':      return 'Now: listening privately — nothing leaves this Echo until it hears the wake word'
+      + (listen.clips ? '. Each wake then also sends the 2 seconds before it (wake clips are on)' : '');
     case 'degraded':   return `Now: button only — ${listen.reason}`;
     case 'controller': return 'Now: streaming continuously to the controller';
     case 'diagnostic': return 'Now: streaming continuously (diagnostic)';
@@ -9875,20 +10291,40 @@ function listenFleetText(devices) {
   return parts.length ? parts.join(' · ') : null;
 }
 
+// The wake word microphone choices for a board. The Dot 3rd gen has four mics
+// and no centre one: 0 is its MK1, and a number past the last mic is read as 0
+// (Beamformer.SetWakeMic), so offering MK5 there did nothing.
+function _wakeMicChoices(board) {
+  const { angles, centre } = _micLayout(board);
+  const mics = angles.length, donut = !centre;
+  const mk = Array.from({ length: mics }, (_, i) => ({ value: i + 1, label: `MK${i + 1}` }));
+  return {
+    sub: donut
+      ? 'MK1, by the action button, unless that mic has failed; this Echo has four, all around the edge'
+      : 'Centre unless that mic has failed; MK1 to MK6 are the ones around the edge',
+    shown: (v) => (v > mics || (donut && v === 1)) ? 0 : v,
+    options: donut ? [{ value: 0, label: 'MK1' }, ...mk.slice(1)] : [{ value: 0, label: 'Centre' }, ...mk],
+  };
+}
+
 function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
                             shadowCapable = true, mixCapable = true,
                             holdCapable = true, triggerCapable = true,
                             localCapable = true, listen = null,
                             hwEchoRef = false, hwRefCapable = true,
-                            emosFleet = true, wakeCueCapable = true,
+                            emosFleet = true, wakeCueCapable = true, followUpTimeoutCapable = true,
+                            wakeWord2Capable = true,
                             volumeCueCapable = true,
                             remoteVolumeArcCapable = true,
                             responseLevelCapable = true,
                             stockSoundCapable = false,
-                            wakeMicCapable = true,
+                            wakeMicCapable = true, board = '', wakeClipPanel = null,
                             sendspinCapable = true, sendspinPanel = null,
                             bleConnectCapable = true, blePanel = null,
-                            sshPanel = null }) {
+                            sshPanel = null, overrides = null,
+                            androidBluetooth = true }) {
+  // androidBluetooth defaults TRUE: the warning it shows is about something
+  // that cannot be undone, so only an Echo known to run emOS goes without it.
   // emosFleet defaults TRUE for the same reason the capability props above do,
   // and for one more: it gates the console password, which is emOS-only, and
   // disabling a setting because we do not KNOW the fleet has an emOS device
@@ -9920,26 +10356,35 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
 
   // Per-stage props: the Fleet/Device switch, and the dimming for a stage
   // that is currently inheriting.
+  // On the fleet page the slot says which Echoes a change here will not
+  // reach, because they keep their own settings for this section.
   const scopeEl = id => scoped
     ? <ScopeToggle local={isLocal(id)} disabled={disabled}
         onChange={local => onScopeChange && onScopeChange(id, local)}/>
-    : null;
+    : overrides?.[id]?.length
+      ? <span title={`Not changed by the fleet: ${overrides[id].slice(0, 8).join(', ')}${overrides[id].length > 8 ? ` and ${overrides[id].length - 8} more` : ''}`}
+          style={{ fontFamily: STAGE_MONO, fontSize: 'var(--fs-2xs)', letterSpacing: 'var(--tracking-label)',
+                   color: 'var(--muted)' }}>{overrideText(overrides[id])}</span>
+      : null;
   const secStyle = id => (disabled || !isLocal(id))
     ? { opacity: 0.45, pointerEvents: 'none' }
     : {};
 
-  // Derive current mic preset from beamAngle
-  const angle = config.beamAngle ?? -1;
-  const currentPreset = angle === -1 ? 'omni' : (angle === 90 ? 'front' : angle === 270 ? 'rear' : 'omni');
+  const currentPreset = _pickupPreset(config);
 
+  // activeMics is what the firmware will use: a fixed angle takes the one edge
+  // mic at that angle, and omni the wake mic, which is the centre one or the
+  // edge mic chosen under Advanced (MK1 on a board with no centre).
+  const layout = _micLayout(board);
+  const wakeMicNo = config.wakeMic >= 1 && config.wakeMic <= layout.angles.length ? config.wakeMic : 0;
   const PRESETS = {
-    // omni = centre mic (ch6) for everything, beamforming genuinely off.
-    // beamformingEnabled:true with beamAngle -1 is AUTO mode (onset-ratio
-    // perimeter mic selection at turn start), which is not what this
-    // preset's label or polar plot promise.
-    omni:  { beamAngle: -1,  beamformingEnabled: false, activeMics: ['mk1','mk2','mk3','mk4','mk5','mk6'], patternType: 'omni'  },
-    front: { beamAngle: 90,  beamformingEnabled: true,  activeMics: ['mk3','mk4','mk5','mk6'],             patternType: 'front' },
-    rear:  { beamAngle: 270, beamformingEnabled: true,  activeMics: ['mk1','mk2','mk3','mk6'],             patternType: 'rear'  },
+    // auto = the default: the turn locks to the edge mic that heard the wake
+    // word best. omni = no lock, so the wake mic for everything.
+    auto:  { beamAngle: -1,  beamformingEnabled: true,  activeMics: layout.angles.map((_, i) => `mk${i + 1}`), patternType: 'auto'  },
+    omni:  { beamAngle: -1,  beamformingEnabled: false,
+             activeMics: [wakeMicNo ? `mk${wakeMicNo}` : layout.centre ? 'centre' : 'mk1'],  patternType: 'omni'  },
+    front: { beamAngle: 180, beamformingEnabled: true,  activeMics: [_micNearest(board, 180)],patternType: 'front' },
+    rear:  { beamAngle: 0,   beamformingEnabled: true,  activeMics: [_micNearest(board, 0)],  patternType: 'rear'  },
   };
 
   function selectPreset(key) {
@@ -9959,13 +10404,8 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
   // Custom models discovered in the controller's data volume (oww_forge
   // output). Tile value = absolute file path — openwakeword accepts paths
   // in place of stock names, so no other plumbing is needed.
-  const [customModels, setCustomModels] = useState([]);
+  const [customModels, loadCustomModels] = useWakeModels();
   const wwFileRef = useRef(null);
-  const loadCustomModels = useCallback(async () => {
-    try { setCustomModels((await API.get('/api/oww_models')).models || []); }
-    catch (e) { /* endpoint requires auth; list just stays empty */ }
-  }, []);
-  useEffect(() => { loadCustomModels(); }, [loadCustomModels]);
 
   async function uploadWakeModel(file) {
     if (!file) return;
@@ -10025,7 +10465,64 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
   const reflectBarge = t => Number((BARGE_T_MIN + BARGE_T_MAX - t).toFixed(3));
   const bargeT = config.bargeInThreshold ?? 0.25;
   const bargeTrack = Math.min(BARGE_T_MAX, Math.max(BARGE_T_MIN, reflectBarge(bargeT)));
-  const wakeT = config.owwThreshold ?? 0.5;
+  const bar = wakeBar(config, customModels);
+  const wakeT = bar.value;
+  // Second wake word (#112). HA is told about the first only (its selects
+  // cannot follow a second), so this is the one place it is chosen; it goes
+  // to the same assistant. Firmware without wake_word_2 cannot score it on
+  // the Echo; scored on the controller it works anywhere.
+  const wakeMics = _wakeMicChoices(board);
+  const word2Ok = wakeWord2Capable || onDeviceMode(config) === 'off';
+  const bar2 = wakeBar(config, customModels, 1);
+
+  // A tile takes slot 1 when clicked; its "2" badge takes slot 2 (#112).
+  // Slot 2's badge is hidden where this Echo cannot hear a second word.
+  const takeSlot = (value, slot) => {
+    const patch = assignWakeSlot(config, value, slot);
+    if (patch) Object.entries(patch).forEach(([k, v]) => set(k, v));
+  };
+  const wakeTile = ({ value, label, sub, subTitle, missing, onDelete }) => {
+    const slot = config.owwModel === value ? 1 : (word2Ok && config.owwModel2 && config.owwModel2 === value ? 2 : 0);
+    const can1 = assignWakeSlot(config, value, 1) !== null;
+    const can2 = assignWakeSlot(config, value, 2) !== null;
+    const same = 'says the same as the other wake word';
+    const badge = (n, can, title) => (
+      <div {...asButton(e => { e.stopPropagation(); if (can) takeSlot(value, n); },
+                        { pressed: slot === n, disabled: disabled || !can })}
+        title={can ? title : same} aria-label={title}
+        style={{ width: 20, height: 20, borderRadius: 'var(--radius-xl)', display: 'grid', placeItems: 'center',
+          fontFamily: mono, fontSize: 'var(--fs-2xs)', fontWeight: 700,
+          border: `1px solid ${slot === n ? 'var(--accent)' : 'var(--border-hard)'}`,
+          background: slot === n ? 'var(--accent)' : 'transparent',
+          color: slot === n ? 'var(--bg)' : 'var(--muted)',
+          opacity: can ? 1 : 0.35, cursor: disabled || !can ? 'default' : 'pointer' }}>{n}</div>
+    );
+    return (
+      <div key={value} {...asButton(() => { if (can1) takeSlot(value, 1); }, { pressed: slot === 1, disabled: disabled || !can1 })}
+        title={can1 ? undefined : same} style={{
+        background: slot
+          ? 'linear-gradient(160deg,var(--accent-tint),var(--accent-line))'
+          : 'linear-gradient(160deg,var(--raised),var(--surface))',
+        border: `1px solid ${slot ? 'var(--accent)' : 'var(--border-soft)'}`,
+        borderRadius: 'var(--radius-lg)', padding: 'var(--space-4) 52px var(--space-4) var(--space-5)', position: 'relative', minWidth: 0,
+        cursor: disabled || !can1 ? 'default' : 'pointer',
+        transition: 'border-color 0.15s, background 0.15s',
+      }}>
+        <div title={label} style={{ fontFamily: "var(--font-sans)", fontSize: 'var(--fs-base)', fontWeight: 600, color: 'var(--text)', ..._ROW_TEXT, display: 'block' }}>{label}</div>
+        <div title={subTitle || sub} style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: missing ? 'var(--error)' : 'var(--text2)', marginTop: 'var(--space-1)', ..._ROW_TEXT, display: 'block' }}>{sub}</div>
+        <div style={{ position: 'absolute', top: 6, right: 6, display: 'flex', gap: 'var(--space-1)' }}>
+          {badge(1, can1, 'Wake word')}
+          {word2Ok && badge(2, can2, slot === 2 ? 'Remove as second wake word' : 'Second wake word')}
+        </div>
+        {!disabled && onDelete && !slot && (
+          <div {...asButton(e => { e.stopPropagation(); onDelete(); })}
+            title="Delete model" aria-label="Delete model"
+            style={{ position: 'absolute', bottom: 4, right: 9, fontFamily: mono, fontSize: 'var(--fs-md)',
+              color: 'var(--muted)', cursor: 'pointer' }}>×</div>
+        )}
+      </div>
+    );
+  };
 
   const bands = config.eqBands ?? [0,0,0,0,0,0,0,0];
   const RING_SCENES = [
@@ -10187,47 +10684,20 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
 
       {/* 02 WAKE WORD */}
       <Stage n="02" title="Wake word"
-        chips={<ScopeChip tone="controller">Controller</ScopeChip>}
-        desc="openwakeword scores the continuous mic stream on the controller. Sensitivity sets the detection threshold — attempts that score close but miss are counted as near-misses (Status tab)."
-        scope={scopeEl('wakeword')} dim={secStyle('wakeword')}>
+        chips={<>
+          {onDeviceMode(config) !== 'off' && <ScopeChip tone="device">Device</ScopeChip>}
+          {onDeviceMode(config) !== 'on' && <ScopeChip tone="controller">Controller</ScopeChip>}
+        </>}
+        desc="The words this Echo wakes to. It listens for them itself unless Wake word detection below says the controller does. Sensitivity sets how sure it must be; when the controller listens, near-misses are counted on the Activity tab."
+        scope={scopeEl('wakeword')} dim={secStyle('wakeword')}
+        after={onDeviceMode(config) === 'on' ? wakeClipPanel : null}>
         <div className="em-grid2" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-12)', alignItems: 'start' }}>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-3)', ...inputStyle }}>
-            {WW_MODELS.map(m => (
-              <div key={m.value} {...asButton(() => set('owwModel', m.value), { pressed: config.owwModel === m.value })} style={{
-                background: config.owwModel === m.value
-                  ? 'linear-gradient(160deg,var(--accent-tint),var(--accent-line))'
-                  : 'linear-gradient(160deg,var(--raised),var(--surface))',
-                border: `1px solid ${config.owwModel === m.value ? 'var(--accent)' : 'var(--border-soft)'}`,
-                borderRadius: 'var(--radius-lg)', padding: 'var(--space-4) var(--space-5)',
-                cursor: disabled ? 'default' : 'pointer',
-                transition: 'border-color 0.15s, background 0.15s',
-              }}>
-                <div title={m.label} style={{ fontFamily: "var(--font-sans)", fontSize: 'var(--fs-base)', fontWeight: 600, color: 'var(--text)', ..._ROW_TEXT, display: 'block' }}>{m.label}</div>
-                <div title={m.value} style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: 'var(--text2)', marginTop: 'var(--space-1)', ..._ROW_TEXT, display: 'block' }}>{m.value}</div>
-              </div>
-            ))}
-            {[...customModels, ...(orphanModel ? [orphanModel] : [])].map(m => (
-              <div key={m.path} {...asButton(() => set('owwModel', m.path), { pressed: config.owwModel === m.path })} style={{
-                background: config.owwModel === m.path
-                  ? 'linear-gradient(160deg,var(--accent-tint),var(--accent-line))'
-                  : 'linear-gradient(160deg,var(--raised),var(--surface))',
-                border: `1px solid ${config.owwModel === m.path ? 'var(--accent)' : 'var(--border-soft)'}`,
-                borderRadius: 'var(--radius-lg)', padding: 'var(--space-4) 22px var(--space-4) var(--space-5)', position: 'relative', minWidth: 0,
-                cursor: disabled ? 'default' : 'pointer',
-                transition: 'border-color 0.15s, background 0.15s',
-              }}>
-                <div title={wwModelLabel(m.path)} style={{ fontFamily: "var(--font-sans)", fontSize: 'var(--fs-base)', fontWeight: 600, color: 'var(--text)', ..._ROW_TEXT, display: 'block' }}>{wwModelLabel(m.path)}</div>
-                <div title={m.file} style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: m.missing ? 'var(--error)' : 'var(--muted)', marginTop: 'var(--space-1)', ..._ROW_TEXT, display: 'block' }}>
-                  {m.missing ? 'missing file' : `custom · ${m.file}`}
-                </div>
-                {!disabled && !m.missing && config.owwModel !== m.path && (
-                  <div {...asButton(e => { e.stopPropagation(); deleteWakeModel(m); })}
-                    title="Delete model" aria-label="Delete model"
-                    style={{ position: 'absolute', top: 4, right: 7, fontFamily: mono, fontSize: 'var(--fs-md)',
-                      color: 'var(--muted)', cursor: 'pointer' }}>×</div>
-                )}
-              </div>
-            ))}
+            {WW_MODELS.map(m => wakeTile({ value: m.value, label: m.label, sub: m.value }))}
+            {[...customModels, ...(orphanModel ? [orphanModel] : [])].map(m => wakeTile({
+              value: m.path, label: wwModelLabel(m.path), subTitle: m.file, missing: m.missing,
+              sub: m.missing ? 'missing file' : `custom · ${m.file}`,
+              onDelete: m.missing ? null : () => deleteWakeModel(m) }))}
             <div {...asButton(() => { if (!disabled) wwFileRef.current?.click(); }, { disabled })} style={{
               background: 'linear-gradient(160deg,var(--raised),var(--surface))',
               border: '1px dashed var(--border-hard)', borderRadius: 'var(--radius-lg)', padding: 'var(--space-4) var(--space-5)',
@@ -10241,7 +10711,9 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
           </div>
           <div>
             <div style={inputStyle}>
-              <Slider label="Sensitivity" sub="wake confidence needed — raise it if ordinary speech wakes the Echo"
+              <Slider label="Sensitivity" sub={bar.source === 'model'
+                  ? "the model's own setting — slide toward Precise if ordinary speech wakes the Echo"
+                  : "wake confidence needed — slide toward Precise if ordinary speech wakes the Echo"}
                 value={wakeTrackFor(wakeT)}
                 min={WAKE_T_MIN} max={WAKE_T_MAX} step={WAKE_T_STEP}
                 formatValue={() => wakeT.toFixed(3)}
@@ -10250,10 +10722,55 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
                 <span style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: 'var(--muted)' }}>Precise</span>
                 <span style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: 'var(--muted)' }}>Eager</span>
               </div>
+              {bar.source === 'set' && bar.rec != null && !disabled && (
+                <div {...asButton(() => set('owwThreshold', WAKE_SEED))}
+                  style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: 'var(--accent)', cursor: 'pointer', marginTop: 'var(--space-2)' }}>
+                  Use the model's setting ({bar.rec.toFixed(2)})
+                </div>
+              )}
+            </div>
+            <div className="em-field" style={{ marginTop: 'var(--space-8)', ...inputStyle }}>
+              <div className="em-field__label">Second wake word</div>
+              <div style={{ fontFamily: "var(--font-sans)", fontSize: 'var(--fs-base)', fontWeight: 600, color: 'var(--text)', marginTop: 'var(--space-3)' }}>
+                {config.owwModel2 ? wwModelLabel(config.owwModel2) : 'None'}
+              </div>
+              <div style={{ fontFamily: mono, fontSize: 'var(--fs-sm)', color: 'var(--muted)', marginTop: 'var(--space-2)' }}>
+                {!word2Ok
+                  ? (config.owwModel2
+                      ? "saved, but this Echo's firmware hears one word — update it to use both"
+                      : "this Echo's firmware hears one word — update it to add a second")
+                  : (config.owwModel2
+                      ? 'also wakes this Echo; both go to your main assistant'
+                      : 'tap 2 on a wake word to add a second')}
+              </div>
+              {word2Ok && config.owwModel2 && (<div style={{ marginTop: 'var(--space-6)' }}>
+                <Slider label="Second word sensitivity" sub={bar2.source === 'model' ? "the model's own setting" : 'wake confidence needed for the second word'}
+                  value={wakeTrackFor(bar2.value)}
+                  min={WAKE_T_MIN} max={WAKE_T_MAX} step={WAKE_T_STEP}
+                  formatValue={() => bar2.value.toFixed(3)}
+                  onChange={v => set('owwThreshold2', reflectT(v))}/>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: -12 }}>
+                  <span style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: 'var(--muted)' }}>Precise</span>
+                  <span style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: 'var(--muted)' }}>Eager</span>
+                </div>
+                {bar2.source === 'set' && bar2.rec != null && !disabled && (
+                  <div {...asButton(() => set('owwThreshold2', WAKE_SEED))}
+                    style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: 'var(--accent)', cursor: 'pointer', marginTop: 'var(--space-2)' }}>
+                    Use the model's setting ({bar2.rec.toFixed(2)})
+                  </div>
+                )}
+              </div>)}
             </div>
             <div style={{ marginTop: 'var(--space-8)', ...inputStyle }}>
-              <Toggle label="Speex denoise" sub="cleans audio before scoring — try in noisy rooms" value={config.owwSpeexNs ?? false} onChange={v => set('owwSpeexNs', v)}/>
-              <Toggle label="Barge-in" sub="wake word interrupts playback — enable AEC first" value={config.bargeInEnabled ?? false} onChange={v => set('bargeInEnabled', v)}/>
+              <Toggle label="Speex denoise"
+                sub={onDeviceMode(config) === 'on'
+                  ? "only works with wake word detection On the controller"
+                  : 'cleans audio before scoring — try in noisy rooms'}
+                disabled={onDeviceMode(config) === 'on'}
+                value={config.owwSpeexNs ?? false} onChange={v => set('owwSpeexNs', v)}/>
+              <Toggle label="Barge-in" sub={(config.aecEnabled ?? true)
+                  ? 'wake word interrupts playback'
+                  : 'wake word interrupts playback — turn on Echo cancel (AEC) under 03 Microphones first'} value={config.bargeInEnabled ?? true} onChange={v => set('bargeInEnabled', v)}/>
               <Slider label="Barge threshold" sub="wake confidence needed during playback — raise it if a response cuts itself short"
                 value={bargeTrack} min={BARGE_T_MIN} max={BARGE_T_MAX} step={BARGE_T_STEP}
                 formatValue={() => bargeT.toFixed(2)}
@@ -10263,17 +10780,17 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
                 <span style={{ fontFamily: mono, fontSize: 'var(--fs-xs)', color: 'var(--muted)' }}>Eager</span>
               </div>
               <Slider label="Arbitration window" sub="ms within which Echoes that hear you count as one request, and one answers; 0 disables" value={config.wakeArbitrationMs ?? 700} min={0} max={2000} step={50} unit="ms" onChange={v => set('wakeArbitrationMs', v)}/>
-              <Toggle label="Save wake-word samples"
+              {!(onDeviceMode(config) === 'on' && wakeClipPanel) && <Toggle label="Save wake-word samples"
                 sub={onDeviceMode(config) === 'off'
                   ? 'saves clips for review in Activity'
-                  : "only works with wake word detection On the controller"}
+                  : "only works with wake word detection On the controller; for an Echo that listens itself, turn on wake clips on that Echo's page"}
                 disabled={onDeviceMode(config) !== 'off'}
-                value={config.wakeClipCapture ?? false} onChange={v => set('wakeClipCapture', v)}/>
+                value={config.wakeClipCapture ?? false} onChange={v => set('wakeClipCapture', v)}/>}
               <Slider label="Minimum sample score" sub="lower catches more near-misses, but more ordinary speech too"
                 disabled={onDeviceMode(config) !== 'off'}
                 value={config.wakeClipMinScore ?? 0.20} min={0.05} max={0.95} step={0.01} formatValue={v => v.toFixed(2)} onChange={v => set('wakeClipMinScore', v)}/>
               <Slider label="Clips kept per device" sub="how many captured clips are kept for review — oldest are pruned as new ones arrive"
-                disabled={onDeviceMode(config) !== 'off'}
+                disabled={onDeviceMode(config) !== 'off' && !(onDeviceMode(config) === 'on' && wakeClipPanel)}
                 value={config.wakeClipKeep ?? 50} min={10} max={500} step={10} unit="clips"
                 formatValue={v => Math.round(v)} onChange={v => set('wakeClipKeep', Math.round(v))}/>
               {/* Accessibility first: the ring is the only other sign the Echo
@@ -10294,6 +10811,15 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
                   ]}
                   onChange={v => set('wakeSoundLevel', v)}/>
               )}
+              {/* An Echo streaming to the controller needs nothing from its
+                  firmware here; one listening for itself ends the wait itself. */}
+              <Slider label="Follow-up listening time"
+                sub={followUpTimeoutCapable || onDeviceMode(config) === 'off'
+                  ? 'how long you have to start answering when Home Assistant asks a question; longer keeps the microphone open longer'
+                  : 'needs newer firmware on this Echo, which always waits 5 seconds'}
+                disabled={!followUpTimeoutCapable && onDeviceMode(config) !== 'off'}
+                value={config.followUpTimeoutS ?? 5} min={1} max={15} step={1} unit="s"
+                formatValue={v => Math.round(v)} onChange={v => set('followUpTimeoutS', Math.round(v))}/>
               {/* Where the wake word is detected (docs/listening.md). Two
                   choices; "shadow" is a developer diagnostic, set through the
                   API and shown here only on an Echo already in it, labelled as
@@ -10340,14 +10866,17 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
       {/* 03 MICROPHONES */}
       <Stage n="03" title="Microphones"
         chips={<ScopeChip tone="device">Device</ScopeChip>}
-        desc="Capture from the 7-mic array. Presets steer which perimeter mic is used during voice turns — wake-word listening always uses the centre mic. Gain here is the only gain in the wake path: it sets the level everything downstream hears."
+        desc={`${!board ? 'Seven mics on the Echo and Echo Dot 2nd gen, four on the Echo Dot 3rd gen.'
+          : layout.centre ? 'This Echo has seven mics: six around the edge and one in the centre.'
+            : 'This Echo has four mics, all around the edge.'} The presets choose which one hears your request: Auto picks the edge mic that heard you best, Omni stays on the one that listens for the wake word, Front uses a mic at the bottom of the picture, by volume down, and Rear one at the top, by volume up. Gain here is the only gain in the wake path: it sets the level everything downstream hears.`}
         scope={scopeEl('microphones')} dim={secStyle('microphones')}>
         <div className="em-grid2" style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: 'var(--space-10)', alignItems: 'center' }}>
           <DeviceDiagram
-            activeMics={PRESETS[currentPreset].activeMics}
-            patternType={PRESETS[currentPreset].patternType}
+            activeMics={PRESETS[currentPreset]?.activeMics || [_micNearest(board, config.beamAngle)]}
+            patternType={PRESETS[currentPreset]?.patternType}
+            board={board}
           />
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 'var(--space-3)', ...inputStyle }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 'var(--space-3)', ...inputStyle }}>
             {Object.entries(PRESETS).map(([key, p]) => (
               <div key={key} {...asButton(() => selectPreset(key), { pressed: currentPreset === key })} style={{
                 background: currentPreset === key
@@ -10359,7 +10888,7 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
                 display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 'var(--space-3)',
                 transition: 'border-color 0.15s, background 0.15s',
               }}>
-                <DeviceDiagramMini activeMics={p.activeMics} patternType={p.patternType}/>
+                <DeviceDiagramMini activeMics={p.activeMics} patternType={p.patternType} board={board}/>
                 <div style={{ fontFamily: mono, fontSize: 'var(--fs-sm)', color: 'var(--text2)' }}>
                   {key.charAt(0).toUpperCase() + key.slice(1)}
                 </div>
@@ -10373,18 +10902,18 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
             <Slider label="Digital gain" sub="ADC digital gain — affects wake + turns" value={config.adcDigitalGain ?? 88} min={0} max={100} onChange={v => set('adcDigitalGain', v)}/>
             <Slider label="Mic gain" sub="fixed gain on the 24-bit capture, pre-16-bit stream" value={config.micGainDb ?? 24} min={0} max={42} unit="dB" onChange={v => set('micGainDb', v)}/>
             <Slider label="Beam angle" sub="-1 = auto (onset-ratio selection)" value={config.beamAngle ?? -1} min={-1} max={359} step={1} onChange={v => set('beamAngle', v)}/>
-            <Toggle label="Beamforming" sub="perimeter mic lock during turns" value={config.beamformingEnabled ?? false} onChange={v => set('beamformingEnabled', v)}/>
-            <Toggle label="Echo cancel (AEC)" sub="subtracts the device's own playback — wake + turns" value={config.aecEnabled ?? false} onChange={v => set('aecEnabled', v)}/>
+            <Toggle label="Beamforming" sub="perimeter mic lock during turns" value={config.beamformingEnabled ?? true} onChange={v => set('beamformingEnabled', v)}/>
+            <Toggle label="Echo cancel (AEC)" sub="subtracts the device's own playback — wake + turns" value={config.aecEnabled ?? true} onChange={v => set('aecEnabled', v)}/>
             <Toggle label="Noise suppression" sub="DTLN denoise on speech-to-text audio only — helps fans/hum, not TV speech" value={config.nsAsr ?? false} onChange={v => set('nsAsr', v)}/>
             <Slider label="AEC delay"
               sub={hwEchoRef
                 ? 'not used — this device has a hardware echo reference'
                 : 'playback write-to-ear latency compensation'}
               disabled={hwEchoRef}
-              value={config.aecDelayMs ?? 250} min={0} max={1000} step={10} unit="ms" onChange={v => set('aecDelayMs', v)}/>
+              value={config.aecDelayMs ?? 0} min={0} max={1000} step={10} unit="ms" onChange={v => set('aecDelayMs', v)}/>
             <Slider label="AEC tail"
               sub={hwEchoRef
-                ? 'fixed at 64ms — this device has a hardware echo reference'
+                ? 'fixed at 80ms — this device has a hardware echo reference'
                 : 'filter length — residual delay error + room reverb'}
               disabled={hwEchoRef}
               value={config.aecTailMs ?? 300} min={50} max={500} step={10} unit="ms" onChange={v => set('aecTailMs', v)}/>
@@ -10416,16 +10945,11 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
               reason on firmware that ignores the key. */}
           <Select label="Wake word microphone"
             sub={wakeMicCapable
-              ? 'Centre unless that mic has failed; MK1 to MK6 are the ones around the edge'
+              ? wakeMics.sub
               : 'needs newer firmware on this Echo'}
             disabled={!wakeMicCapable}
-            value={config.wakeMic ?? 0}
-            options={[
-              { value: 0, label: 'Centre' },
-              { value: 1, label: 'MK1' }, { value: 2, label: 'MK2' },
-              { value: 3, label: 'MK3' }, { value: 4, label: 'MK4' },
-              { value: 5, label: 'MK5' }, { value: 6, label: 'MK6' },
-            ]}
+            value={wakeMics.shown(config.wakeMic ?? 0)}
+            options={wakeMics.options}
             onChange={v => set('wakeMic', v)}/>
         </StageAdvanced>
       </Stage>
@@ -10484,6 +11008,10 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
           )}
         </div>
         <div style={{ marginTop: 'var(--space-7)', ...inputStyle }}>
+          <Toggle label="Festive mode"
+            sub="a slow, dim red and green chase while the Echo is idle"
+            value={config.ledFestive ?? false}
+            onChange={v => set('ledFestive', v)}/>
           <Toggle label="Remote volume arc"
             sub={remoteVolumeArcCapable ? 'shows the cyan level arc for non-zero Home Assistant and other remote volume changes' : 'needs newer firmware on this Echo'}
             disabled={!remoteVolumeArcCapable}
@@ -10523,8 +11051,15 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
       {/* 05 ADVANCED — button-turn internals: processing + speech gate */}
       <Stage n="05" title="Advanced"
         chips={<><ScopeChip tone="device">Device</ScopeChip><ScopeChip>Button turns only</ScopeChip></>}
-        desc="Everything here affects only bounded button-press turns — except the action button setting, which decides whether a tap starts one at all, and the USB console and controller address, which are not about turns. Wake-word turns stream continuously — Home Assistant's VAD endpoints them, and the controller closes accidental wakes after 5s of silence relative to the room's measured noise floor — so none of these settings touch the wake path."
-        scope={scopeEl('advanced')} dim={secStyle('advanced')}>
+        desc="Settings for requests you start with the button. Two things here are wider: the action button setting decides whether a tap starts a request at all, and the USB console, SSH and controller address are not about requests. Nothing here changes requests that start with the wake word."
+        scope={scopeEl('advanced')} dim={secStyle('advanced')}
+        after={<>
+          {subHeader('SSH')}
+          {/* Per Echo, never fleet: the fleet view says where it lives. */}
+          {sshPanel || <div style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)', color: 'var(--muted)' }}>
+            {scoped ? 'Needs emOS on this Echo, with an image that includes SSH.' : 'Turned on per Echo, in that Echo\'s config.'}
+          </div>}
+        </>}>
         {subHeader('Action button', true)}
         <div className="em-grid2" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 var(--space-12)', ...inputStyle }}>
           {/* Offered only when the device says it can measure a hold. The
@@ -10545,7 +11080,7 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
             label="Console password"
             disabled={!emosFleet}
             sub={emosFleet
-              ? "prompts before the USB serial console hands over a root shell. Applies to emOS devices only — FireOS uses adb. Fleet-wide, and pushed straight to every connected device on save; one that is offline picks it up when it reconnects. Forgetting it costs a reflash, not a device."
+              ? "prompts before the USB serial console hands over a root shell. Applies to emOS devices only — FireOS uses adb. Fleet-wide, and pushed straight to every connected device on save; one that is offline picks it up when it reconnects. If you forget it, set a new one here."
               : 'every device in this fleet runs FireOS, which uses adb for USB access — this setting would do nothing'}
             isSet={config.consolePassword === '__unchanged__'}
             onChange={v => set('consolePassword', v)}/>
@@ -10562,13 +11097,6 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
             disabled={!emosFleet}
             onChange={v => set('consoleTimeoutMin', v)}/>
         </div>
-        {subHeader('SSH')}
-        <div style={{ ...inputStyle }}>
-          {/* Per Echo, never fleet: the fleet view says where it lives. */}
-          {sshPanel || <div style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)', color: 'var(--muted)' }}>
-            {scoped ? 'Needs emOS on this Echo, with an image that includes SSH.' : 'Turned on per Echo, in that Echo\'s config.'}
-          </div>}
-        </div>
         {subHeader('Controller address')}
         <div style={{ ...inputStyle }}>
           <ControllerEndpointsField readOnly={scoped || disabled}
@@ -10582,15 +11110,16 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
         {subHeader('Speech gate')}
         <div className="em-grid2" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 'var(--space-2) var(--space-10)', ...inputStyle }}>
           <Slider label="Threshold" sub="RMS above this = speech (pre-gain units)" value={config.vadThreshold ?? 0.001} min={0.0001} max={0.02} step={0.0001} onChange={v => set('vadThreshold', v)}/>
-          <Slider label="Speech gate" sub="speech needed to open" value={config.vadSpeechMs ?? 160} min={32} max={320} step={32} unit="ms" onChange={v => set('vadSpeechMs', v)}/>
-          <Slider label="Silence gate" sub="silence needed to close" value={config.vadSilenceMs ?? 800} min={200} max={2000} step={100} unit="ms" onChange={v => set('vadSilenceMs', v)}/>
+          <Slider label="Speech gate" sub="speech needed to open" value={config.vadSpeechMs ?? 32} min={32} max={320} step={32} unit="ms" onChange={v => set('vadSpeechMs', v)}/>
+          <Slider label="Silence gate" sub="silence needed to close" value={config.vadSilenceMs ?? 900} min={200} max={2000} step={100} unit="ms" onChange={v => set('vadSilenceMs', v)}/>
         </div>
       </Stage>
 
       {/* 06 BLUETOOTH */}
       <Stage n="06" title="Bluetooth"
         chips={<><ScopeChip tone="device">Device</ScopeChip><ScopeChip tone="controller">Controller</ScopeChip></>}
-        desc="Turns the device into a Home Assistant Bluetooth proxy: it passively listens for BLE advertisements (presence beacons, temperature sensors) and forwards them to HA as a separate ESPHome device — independent of the voice assistant. Enabling permanently switches the Dot's Bluetooth chip away from Android's stack (Bluetooth speaker pairing, never used by EchoMuse, stops being possible)."
+        desc={'Turns the device into a Home Assistant Bluetooth proxy: it passively listens for BLE advertisements (presence beacons, temperature sensors) and forwards them to HA as a separate ESPHome device — independent of the voice assistant.'
+          + (androidBluetooth ? " On an Echo running FireOS 5, turning it on permanently takes the Bluetooth chip from Android (Bluetooth speaker pairing, never used by EchoMuse, stops being possible)." : '')}
         scope={scopeEl('bluetooth')} dim={secStyle('bluetooth')}
         after={(config.bleProxyConnections ?? false) ? blePanel : null}>
         <div className="em-grid2" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 var(--space-12)', ...inputStyle }}>
@@ -10606,7 +11135,7 @@ function DeviceConfigForm({ config, onChange, disabled, sections, onScopeChange,
       {/* 07 SENDSPIN */}
       <Stage n="07" title="Sendspin"
         chips={<ScopeChip tone="device">Device</ScopeChip>}
-        desc="Makes the Echo a Sendspin player, so Music Assistant can group it with other speakers and play to all of them in sync. Music Assistant connects to the Echo directly. Music from Home Assistant still takes priority and leaves the group. Early Access."
+        desc="Makes the Echo a Sendspin player, so Music Assistant can group it with other speakers and play to all of them in sync. Music Assistant connects to the Echo directly. Music from Home Assistant still takes priority and leaves the group."
         scope={scopeEl('sendspin')} dim={secStyle('sendspin')}
         after={(config.sendspinEnabled ?? false) ? sendspinPanel : null}>
         <div className="em-grid2" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 var(--space-12)', ...inputStyle }}>
@@ -10676,6 +11205,35 @@ function BleProxyKey({ deviceId, status, isAdmin }) {
       {key && <div style={{ color: 'var(--muted)', fontSize: 'var(--fs-sm)' }}>Home Assistant asks for this on the BT Proxy device. Anyone with it can use this Echo's connections.</div>}
       {error && <div style={{ color: 'var(--error)' }}>{error}</div>}
     </div>
+  );
+}
+
+// WakeClipSwitch: whether ONE privately listening Echo also sends the audio
+// before each of its own wakes. Saved at once, not with "Push config": it is
+// this Echo's, never the fleet's (em_config_sections.DEVICE_KEYS). What the
+// Echo is really doing is the "Now:" line (listen.clips), never this switch.
+function WakeClipSwitch({ deviceId, capable, on, isAdmin }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const save = async (enabled) => {
+    setBusy(true); setError('');
+    try {
+      await API.post(`/api/devices/${deviceId}/wake_clip`, { enabled });
+    } catch (e) {
+      setError(e.error || e.message || 'Could not save');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <Toggle label="Save wake clips" disabled={!isAdmin || busy || (!capable && !on)}
+        sub={capable
+          ? 'after each wake, this Echo also sends the 2 seconds before it, to review in Activity. A false wake sends whatever the room was saying. Saves at once'
+          : "needs newer firmware on this Echo"}
+        value={on} onChange={save}/>
+      {error && <div style={{ color: 'var(--error)', fontSize: 'var(--fs-sm)' }}>{error}</div>}
+    </>
   );
 }
 
@@ -10823,6 +11381,7 @@ function DeployAllModal({ release, devices, deployState, onStarted, onDismiss, o
   const SKIP_REASONS = {
     not_approved:       'not approved',
     already_current:    'already up to date',
+    ahead_of_release:   'runs a newer build',
     update_in_progress: 'update already running',
   };
 
@@ -10937,7 +11496,8 @@ function DeployAllModal({ release, devices, deployState, onStarted, onDismiss, o
 // Gear icon → modal with two tabs: Fleet Config and Account.
 
 function SettingsPanel({ globalConfig, onGlobalConfigChange, onClose, username, isAdmin,
-                        emosFleet = true }) {
+                        emosFleet = true, devices = [] }) {
+  const overrides = fleetOverrides(devices);
   const [tab, setTab]             = useState('fleet');
   const [config, setConfig]       = useState({ ...globalConfig });
   const [dirty, setDirty]         = useState(false);
@@ -11066,12 +11626,16 @@ function SettingsPanel({ globalConfig, onGlobalConfigChange, onClose, username, 
     editedDuringSave.current = false;
     try {
       const res = await API.post('/api/global/config', config);
+      const skipped = skippedBySave(globalConfig, config, overrides);
       onGlobalConfigChange(config);
       setDirty(editedDuringSave.current);
       const n = res.pushed_to?.length ?? 0;
-      setSaveMsg({ ok: true, text: n > 0
+      const base = n > 0
         ? `Saved — pushed live to ${n} device${n === 1 ? '' : 's'} on fleet config`
-        : 'Saved' });
+        : 'Saved';
+      setSaveMsg({ ok: true, text: skipped.length
+        ? `${base}. Not changed on ${echoesPhrase(skipped)}: own settings`
+        : base });
     } catch(e) {
       setSaveMsg({ ok: false, text: e.error || 'Failed to save global config' });
     }
@@ -11126,7 +11690,7 @@ function SettingsPanel({ globalConfig, onGlobalConfigChange, onClose, username, 
                 Default config applied to all devices unless overridden per-device.
               </div>
               <DeviceConfigForm config={config} onChange={setConf} disabled={false}
-                emosFleet={emosFleet}/>
+                emosFleet={emosFleet} overrides={overrides}/>
               {dirty && (
                 <div style={{ display:'flex', gap:'var(--space-5)', marginTop:'var(--space-12)' }}>
                   <Pill accent disabled={saving} onClick={saveGlobalConfig}>{saving ? 'Saving…' : 'Save & push to fleet'}</Pill>
@@ -11658,13 +12222,15 @@ function App() {
               }}>{ctrlRelease.notes}</pre>
               <div style={{ fontFamily:"var(--font-mono)", fontSize:'var(--fs-xs)', color:'var(--muted)',
                             marginTop:'var(--space-7)', lineHeight:1.6 }}>
-                Update it yourself, from wherever your compose file lives:
+                {isIngress()
+                  ? 'Update EchoMuse in Home Assistant, as you would any other app.'
+                  : 'Update it yourself, in the folder that holds your compose file:'}
               </div>
-              <pre style={{
+              {!isIngress() && <pre style={{
                 fontFamily:"var(--font-mono)", fontSize:'var(--fs-sm)', color:'var(--lcd-green)',
                 background:'rgba(0,0,0,0.35)', border:'1px solid rgba(0,0,0,0.5)',
                 borderRadius:'var(--radius-md)', padding:'var(--space-5) var(--space-6)', margin:'var(--space-4) 0 0', overflowX:'auto',
-              }}>docker compose pull &amp;&amp; docker compose up -d</pre>
+              }}>{CTRL_UPDATE_COMMAND}</pre>}
               {ctrlRelease.release_url && (
                 <a href={ctrlRelease.release_url} target="_blank" rel="noreferrer"
                    style={{ fontFamily:"var(--font-mono)", fontSize:'var(--fs-xs)', color:'var(--muted)',
@@ -11840,6 +12406,7 @@ function App() {
              said, which is not the same answer — see em_db.fleet_base_os. */
           emosFleet={!status?.fleet_base_os?.length
                      || status.fleet_base_os.includes('emos')}
+          devices={devices}
           onClose={() => setShowSettings(false)}
           username={role}
           isAdmin={isAdmin}

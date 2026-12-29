@@ -60,8 +60,6 @@ def test_dashboard_bundle_is_cache_busted():
     Asserted at the source level because the alternative is starting an aiohttp
     app, which this suite deliberately does not do.
     """
-    import re
-    from pathlib import Path
 
     handler = _sources.def_source("_serve_dashboard")
 
@@ -135,31 +133,21 @@ def test_dashboard_paths_are_ingress_safe():
         "config.yaml must set the env var that gates ingress-only mode"
 
 
-def test_addon_default_threshold_matches_the_controller():
+def test_options_the_database_overrides_are_not_offered():
     """
-    A fresh add-on install is the ONLY case where a shipped default is
-    visible — an existing deployment stores every key already, so
-    DEFAULT_DEVICE_CONFIG never gets consulted. That makes config.yaml's
-    copy of the wake threshold the one users actually meet, and a stale
-    one silently ships the value the default was changed away from.
-
-    Shipped as 0.3 while em_db said 0.5 (#144), which is exactly the drift
-    this pins. Parsed rather than imported: CI installs pytest/numpy/scipy
-    only, so there is no yaml module here.
+    The wake word, its sensitivity and device approval were app options that
+    did nothing: the database holds all three from first start, so the option
+    was a fallback never reached. The dashboard sets them.
     """
-    import sys
-    sys.path.insert(0, str(CONTROLLER))
-    from em_db import DEFAULT_DEVICE_CONFIG
-
-    config = (CONTROLLER / "config.yaml").read_text()
-    match = re.search(r"^\s*oww_threshold:\s*([0-9.]+)", config, re.M)
-    assert match, "config.yaml has no oww_threshold option"
-    assert float(match.group(1)) == DEFAULT_DEVICE_CONFIG["owwThreshold"], (
-        f"config.yaml ships oww_threshold {match.group(1)} but "
-        f"em_db.DEFAULT_DEVICE_CONFIG says "
-        f"{DEFAULT_DEVICE_CONFIG['owwThreshold']} — a fresh add-on install "
-        f"would get the stale value"
-    )
+    retired = ("oww_model", "oww_threshold", "device_approval")
+    for name in ("config.yaml", "translations/en.yaml"):
+        text = (CONTROLLER / name).read_text()
+        for key in retired:
+            assert not re.search(rf"^\s*{key}:", text, re.M), f"{name} offers {key}"
+    # Saved by an older version, they must not be reported as drift.
+    start = (CONTROLLER / "em_start.py").read_text()
+    block = re.search(r"RETIRED_OPTIONS = \{(.*?)\}", start, re.S).group(1)
+    assert all(f'"{key}"' in block for key in retired)
 
 
 def test_addon_default_reply_wait_matches_the_controller():
@@ -298,7 +286,6 @@ def test_debloat_sync_reconciles_both_halves():
     so a sync that only refreshed the script would have looked like it worked
     and changed nothing on any device.
     """
-    from pathlib import Path
     fn = _sources.def_source("sync_debloat")
 
     assert "echomuse-debloat.sh" in fn, "the boot script half must be synced"
@@ -334,7 +321,6 @@ def test_stale_release_cache_is_not_returned_when_it_has_aged_out():
     The refresh is now awaited when the DB cache has aged past the check
     interval, falling back to the stale value only if the fetch fails.
     """
-    from pathlib import Path
     fn = _sources.def_source("cached_firmware")
 
     assert "await fetch_firmware()" in fn, \
@@ -378,7 +364,7 @@ def test_streamed_playback_waits_for_the_device_not_a_computed_sleep():
     # what the old attribute was called.
     assert "begin_playback()" in fn, \
         "streamed playback must register a playback waiter"
-    assert "playback_ev.wait()" in fn, \
+    assert "playback.ended.wait()" in fn, \
         "streamed playback must await the device's playback_stats"
     assert "end_playback(" in fn, \
         ("the waiter must be retired in a finally, or a cancelled playback "
@@ -394,7 +380,6 @@ def test_send_ms_stays_socket_write_time():
     whole investigation on 2026-07-20". Timing the whole streaming loop instead
     folds HA's synthesis time in and makes it read exactly like delivery.
     """
-    from pathlib import Path
     src = _sources.all_source()
     fn = src[src.index("async def stream_speaker_chunks"):]
     fn = fn[:fn.index("\n    async def ", 1) if "\n    async def " in fn[1:] else len(fn)]
@@ -424,8 +409,17 @@ def test_meter_ring_is_raised_when_audio_starts_not_at_playback_setup():
     fn = src[src.index("async def post_turn_play_esphome"):]
     fn = fn[:fn.index("\n            # P0-1")]
 
-    assert "em_playback.meter_at_playback_start(pcm_chunks" in fn, \
+    assert "on_start=meter_on" in fn, \
         "the meter must be gated on the first audio reaching the device"
+    assert "meter_at_playback_start" not in fn, \
+        "the wrapper must be applied by the playback, not at setup"
+
+    # And the wrapper is applied AFTER the playback registered its own start
+    # waiter, so a timer or announcement report cannot take it.
+    stream = _sources.def_source("run_streaming_post_turn_playback")
+    assert stream.index("playback = device.begin_playback()") < \
+        stream.index("em_playstart.meter_at_playback_start("), \
+        "the meter must watch the waiter this playback registered"
 
     # A meter send is legitimate inside the nested helpers (_meter_on, and the
     # dead-man refresher). What must not exist is one in the function's OWN
@@ -443,12 +437,15 @@ def test_meter_gate_fires_for_responses_shorter_than_the_prime_window():
     fire the callback too, or short answers play with no ring at all.
     """
     import _sources
-    fn = _sources.def_source("meter_at_playback_start")
+    fn = _sources.def_source("_estimate_at_playback_start")
 
     body = fn.split("async for")[1]
-    assert "if not fired:" in body.rsplit("\n", 4)[-4:][0] or "if not fired" in body, \
+    assert "if not fired:" in body, \
         "the generator must fire on exhaustion for sub-prime-length responses"
-    assert "SPEAKER_PRIME_SECONDS" in fn, \
+    assert "await on_start()" in fn.rsplit("if not fired:", 1)[1], \
+        "exhaustion must raise the meter, not just stop counting"
+    assert "SPEAKER_PRIME_SECONDS" in _sources.def_source(
+        "run_streaming_post_turn_playback"), \
         "the threshold must track the device's actual prime window"
 
 
@@ -491,7 +488,6 @@ def test_controller_notes_come_from_the_tag_annotation():
     tag object. Reading them from the releases list would return the newest
     DEVICE firmware release instead — right shape, wrong product.
     """
-    from pathlib import Path
     fn = _sources.def_source("fetch_controller")
     assert "GITHUB_TAGS_URL" in fn and "GITHUB_TAG_OBJECT_URL" in fn, \
         "controller notes must come from the tag annotation, not /releases"
@@ -798,7 +794,6 @@ def test_data_reconnect_grace_is_per_stream_not_per_frame():
     voice lock. That failure is worse than the truncation it replaces, which
     is why the shape is pinned rather than the constant.
     """
-    from pathlib import Path
     src = _sources.all_source()
 
     fn = src[src.index("    async def send_data(self, data: bytes):"):]
@@ -2374,7 +2369,9 @@ def test_the_reconcile_is_debounced_and_claimed_before_the_work():
     multi-megabyte push, and a device that reconnects mid-run must not start a
     second one against the same shell plane.
     """
-    fn  = _strip_prose(_sources.def_source("em_reconcile.on_connect"))
+    # on_connect wraps _on_connect (#1355); the debounce is in either.
+    fn  = _strip_prose(_sources.def_source("em_reconcile.on_connect")
+                       + _sources.def_source("em_reconcile._on_connect"))
     assert "_due(" in fn, "the reconcile must be debounced per device"
 
     decide = _strip_prose(_sources.def_source("em_reconcile._due"))
@@ -2390,7 +2387,8 @@ def test_emos_crash_logs_are_checked_on_connect_before_the_debounce():
     only for a device that positively reported emOS, which is what saves the
     ram console.
     """
-    fn = _strip_prose(_sources.def_source("em_reconcile.on_connect"))
+    fn = _strip_prose(_sources.def_source("em_reconcile._on_connect"))
+    assert "_on_connect(" in _sources.def_source("em_reconcile.on_connect")
     assert "_collect_crash_log(" in fn
     assert fn.index("_collect_crash_log(") < fn.index("_due(")
     gate = fn[:fn.index("_collect_crash_log(")]
@@ -2450,9 +2448,10 @@ def test_the_payload_syncs_tell_a_missing_file_from_a_silent_device():
 def test_the_update_endpoint_refuses_a_version_the_device_already_runs():
     fn = _strip_prose(_sources.def_source("_post_device_update"))
 
-    assert 'row["firmware_ver"] == release["version"]' in fn, (
+    assert 'version.install_refusal(' in fn and 'row["firmware_ver"]' in fn, (
         "the update endpoint must compare the target against what the device "
-        "is already running"
+        "is already running (version.install_refusal; behaviour in "
+        "tests/test_deploy_ahead_of_release.py)"
     )
     assert "already_running" in fn, "the refusal needs a named error code"
     assert 'body.get("force")' in fn, (
@@ -2688,9 +2687,16 @@ def test_the_flash_step_verifies_against_the_partition():
     # Matched against shell CALLS, not against the text "of=" — the restore's
     # failure message quotes a dd command for the operator to run by hand, and
     # a guard that greps for the thing it forbids finds the prose explaining it
-    # and fails on a file that is correct. Three times now.
+    # and fails on a file that is correct. Three times now. A dd whose output
+    # is a scratch file under /tmp READS the partition (the restore reads its
+    # header to compare boards, #1345), so only an of= elsewhere is a write.
+    def writes_partition(line):
+        return "c.shell(" in line and re.search(r"\bof=(?!/tmp/)", line) is not None
+    assert writes_partition("await c.shell(`dd if=${img} of=${target} bs=2048`);")
+    assert writes_partition("await c.shell('dd if=/tmp/x.img of=/dev/block/mmcblk0p10');")
+    assert not writes_partition("await c.shell(`dd if=${target} of=/tmp/emos_hdr.img bs=4096 count=1`);")
     for line in fn.splitlines():
-        assert not ("c.shell(" in line and "of=" in line), (
+        assert not writes_partition(line), (
             "no caller may issue its own partition write — the one dd that "
             f"does lives in _writeBootPartition: {line.strip()}")
 
@@ -2927,7 +2933,7 @@ def test_the_emos_release_workflow_asserts_what_it_publishes():
     # The off-target checks run against the source being published. Each one
     # drives a parser or an invariant whose failure is silent on hardware.
     for check in ("ringsim --check", "pwcheck", "tmoutcheck", "wpacheck",
-                  "cmdlinecheck", "dnscheck"):
+                  "cmdlinecheck", "dnscheck", "wifiundocheck", "dhcpcheck"):
         assert check in wf, f"the release must run {check}"
     # The bundle is what carries everything but the compat init, so a release
     # that skipped building it would publish an empty-handed payload.
@@ -2938,7 +2944,9 @@ def test_the_emos_release_workflow_asserts_what_it_publishes():
 
     published = set()
     for job in yaml.safe_load(wf)["jobs"].values():
-        for step in job["steps"]:
+        # A job that calls a reusable workflow (armv7-tools) has no steps of
+        # its own; it publishes nothing.
+        for step in job.get("steps", []):
             files = (step.get("with") or {}).get("files")
             if files:
                 published |= {f.strip() for f in files.split("\n") if f.strip()}
@@ -3307,3 +3315,25 @@ def test_every_emos_panel_button_runs_its_own_step_by_id():
             assert a.strip() == f"_E.{m.group(1)}", (
                 f"a button in the {m.group(1)} panel runs runStep({a}); it must "
                 f"run its own step, by id")
+
+
+def test_only_the_add_on_manifests_look_like_add_ons():
+    """
+    Home Assistant's Supervisor clones this repository and reads every
+    `**/config.*` ending .yaml, .yml or .json as an add-on manifest, at any
+    depth, skipping only paths with a dot-directory or `rootfs` in them
+    (supervisor/store/data.py, _find_app_configs). The forge's training
+    template was named config.template.yml, and each store refresh logged an
+    error about it (#1446).
+    """
+    import subprocess
+    root = CONTROLLER.parent
+    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=root, check=True,
+                             capture_output=True, text=True).stdout.split("\0")
+    found = {p for p in map(Path, filter(None, tracked))
+             if fnmatch.fnmatchcase(p.name, "config.*")
+             and p.suffix in (".yaml", ".yml", ".json")
+             and not any(part.startswith(".") or part == "rootfs" for part in p.parts)}
+    assert found == {Path("controller/config.yaml"), Path("controller-ea/config.yaml")}, (
+        "Home Assistant would read these as add-on manifests: "
+        f"{sorted(map(str, found))}")

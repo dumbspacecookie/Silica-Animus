@@ -71,9 +71,8 @@ import os
 import socket
 import time
 import uuid
-from typing import AsyncIterator, TYPE_CHECKING, Optional
-
-import numpy as np
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Optional
 
 from zeroconf.asyncio import AsyncZeroconf
 from zeroconf import ServiceInfo
@@ -89,7 +88,6 @@ import em_recordings
 import em_runbarrier
 import em_earlytts
 import em_speechgate
-import em_wav
 import em_oww_models
 import em_oww_metadata
 import em_player
@@ -354,6 +352,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         # STT_END seen this turn. Only read on an answer-only run, where
         # INTENT_END structurally never arrives — see _answer_only.
         self._stt_ended         = False
+        self._stt_started       = False
         # This turn was started by HA's announce-then-listen, and HA may have
         # truncated its own pipeline at STT. `assist_satellite.ask_question`
         # sets `end_stage = STT` (entity.py, keyed on its answer future), so
@@ -925,7 +924,10 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 return
             log.debug(f"[{self._log_name}] Aborted run drained — our RUN_START seen")
 
-        if event_type == ET.VOICE_ASSISTANT_STT_VAD_START:
+        if event_type == ET.VOICE_ASSISTANT_STT_START:
+            self._stt_started = True
+
+        elif event_type == ET.VOICE_ASSISTANT_STT_VAD_START:
             # HA's model-driven VAD heard speech begin — authoritative
             # counterpart to the controller's SNR-relative check in
             # _stream_mic_audio (covers quiet speech in a noisy room that
@@ -1077,23 +1079,25 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 # against — the overwhelmingly common case.
                 self._run_finished = True
                 self._tts_event.set()
-            elif self._stt_ended:
-                # HA ended the run between STT and the intent's result, which
-                # is HA cancelling its own pipeline: ask_question, announce
-                # and start_conversation all open with
+            elif self._stt_started:
+                # HA ended the run after STT began, before intent completed.
+                # An announcement can cancel the pipeline while the user is
+                # still speaking, before STT_END. ask_question, announce and
+                # start_conversation all open with
                 # _cancel_running_pipeline(). When the turn's own intent is
                 # what asked (#506), that is this run, the question follows
                 # 2ms later, and waiting out the reply timeout holds the
                 # voice lock the question needs. The premature RUN_END this
-                # guard is for arrives before STT_START, so STT_END tells the
+                # guard is for arrives before STT_START, so STT_START tells the
                 # two apart. Measured 2026-10-12 on 15LE, twice: STT result,
                 # RUN_END +5ms, AnnounceRequest +7ms, then 30s of nothing.
                 log.info(
-                    f"[{self._log_name}] HA ended the run before the intent "
-                    f"finished — ending the turn"
+                    f"[{self._log_name}] HA ended the run after STT started "
+                    f"but before intent finished — ending the turn"
                 )
                 self._run_finished = True
                 self._ha_ended_early = True
+                self._ha_vad_end.set()
                 self._tts_event.set()
             else:
                 log.debug(
@@ -1282,6 +1286,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         trace: "em_turn_record.TurnTrace | None" = None,
         preroll_discard: int = VOICE_PREROLL_DISCARD,
         wake_word_phrase: str = "",
+        follow_up_timeout: int | None = None,
     ) -> None:
         """
         Execute one voice turn over the live HA connection.
@@ -1300,7 +1305,8 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         the "...Jarvis" tail); button and continuation turns pass 0 — they
         have no wake-word bleed to remove, and discarding real command audio
         just re-introduces the onset-clipping bug P0-1 fixed on the wake path
-        (see review C3). Returns nothing; the caller reads
+        (see review C3). follow_up_timeout overrides the no-speech window only
+        for HA follow-ups. Returns nothing; the caller reads
         self._continue_conversation after this returns to decide whether to
         re-trigger — see trigger_voice_turn().
         """
@@ -1333,6 +1339,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         )
         self._run_started           = False
         self._run_finished          = False
+        self._stt_started           = False
         self._ha_ended_early        = False
         self._ha_never_started      = False
         self._tts_started           = False
@@ -1395,10 +1402,11 @@ class EchoMuseSatellite(SatelliteServerProtocol):
             # device's own sentinel ever arrives, this bounds the damage
             # instead of hanging the turn (and the spinner) indefinitely.
             try:
-                await asyncio.wait_for(
-                    self._stream_mic_audio(device, preroll_discard=preroll_discard),
-                    timeout=20.0,
-                )
+                async with em_turnclock.stream_timeout() as on_speech:
+                    await self._stream_mic_audio(
+                        device, preroll_discard=preroll_discard,
+                        follow_up_timeout=follow_up_timeout, on_speech=on_speech,
+                    )
             except asyncio.TimeoutError:
                 log.warning(
                     f"[{self._log_name}] Mic streaming phase hit the 20s hard "
@@ -1480,15 +1488,6 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 # it was added — the metric that diagnosed #28 in the first
                 # place. For a streaming design "time to first audio" is both
                 # truthful and the more useful number.
-                async def _stamp_first_audio(chunks):
-                    stamped = False
-                    async for chunk in chunks:
-                        if not stamped:
-                            stamped = True
-                            if trace:
-                                trace.t_tts_fetched_ms = trace.elapsed_ms()
-                        yield chunk
-
                 try:
                     if trace:
                         trace.t_playback_ms = trace.elapsed_ms()
@@ -1502,7 +1501,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                     # Closed explicitly: the player BREAKS out of its loop on
                     # a barge-in, and teardown (ffmpeg's kill) must run then,
                     # not whenever the generator is collected.
-                    async with contextlib.aclosing(_stamp_first_audio(chunks)) as stamped:
+                    async with contextlib.aclosing(em_turn_record.stamp_first_audio(chunks, trace)) as stamped:
                         pcm_bytes = await post_turn_play(stamped)
                 except Exception as e:
                     log.error(f"[{self._log_name}] TTS audio stream failed: {e}")
@@ -1658,7 +1657,11 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                     pass  # dashboard notification is best-effort
             log.info(f"[{self._log_name}] ESPHome voice turn complete")
 
-    async def _stream_mic_audio(self, device, preroll_discard: int = VOICE_PREROLL_DISCARD) -> None:
+    async def _stream_mic_audio(
+        self, device, preroll_discard: int = VOICE_PREROLL_DISCARD,
+        follow_up_timeout: int | None = None,
+        on_speech: Callable[[], None] | None = None,
+    ) -> None:
         """
         Pull PCM frames from device.voice_queue and send them to HA as
         VoiceAssistantAudio messages.
@@ -1767,6 +1770,9 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         speech_seen = False
         listening_since = None      # monotonic; set when the first real frame lands
         turn_start = time.monotonic()
+        windows = em_turnclock.no_speech_windows(
+            follow_up_timeout, getattr(device, "mic_gated", False),
+        )
 
         # Controller-side endpointing, armed only when HA's VAD has been ruled
         # out — see em_turnclock.ha_vad_stalled_verdict for why the absence of
@@ -1783,16 +1789,18 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         # open, speech_seen comes from the gate rather than the RMS check,
         # which ducked-music residue passes. None = model unavailable, and
         # the turn streams ungated exactly as before.
-        vad = em_speechgate.new_turn()
-        gate = em_speechgate.SpeechGate() if vad is not None else None
+        vad = em_speechgate.new_turn(device.speech_scoring(), device.noise_floor)
+        gate = em_speechgate.SpeechGate(skip=em_speechgate.tail_frames(device.listen_session)) if vad else None
+        # Whether the early beam lock in the gate branch below has fired
+        # this turn: at most one per turn, however many frames clear the
+        # room's noise floor while the gate is still holding.
+        early_locked = False
 
-        def _is_speech(chunk: bytes) -> bool:
-            samples = np.frombuffer(chunk, dtype=np.int16)
-            if samples.size == 0:
-                return False
-            rms = float(np.sqrt(np.mean((samples.astype(np.float64) / 32768.0) ** 2)))
-            floor = getattr(device, "noise_floor", 0.0)
-            return rms >= max(3.0 * floor, 0.004)
+        def _mark_speech() -> None:
+            nonlocal speech_seen
+            speech_seen = True
+            if on_speech is not None:
+                on_speech()
 
         try:
             while True:
@@ -1817,19 +1825,22 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                         self._send_one(api_pb2.VoiceAssistantAudio(data=b"", end=True))
                     return
 
+                now = time.monotonic()
+
                 # No-speech timeout: if nothing above the room's noise floor has
-                # arrived within NO_SPEECH_TIMEOUT seconds, treat as accidental
+                # arrived within the no-speech window, treat as accidental
                 # wake and close quietly. Once speech is detected, HA's VAD owns
                 # end-of-turn.
                 # HA's VAD hearing speech also disarms the timeout — covers quiet
                 # speech in a noisy room that misses the 3×-floor check below.
                 if not speech_seen and self._ha_vad_start.is_set():
-                    speech_seen = True
+                    _mark_speech()
                     log.debug(f"[{self._log_name}] Speech detected (HA VAD start) — no-speech timeout disarmed")
 
                 give_up, why = em_turnclock.no_speech_verdict(
-                    now=time.monotonic(), turn_start=turn_start,
+                    now=now, turn_start=turn_start,
                     listening_since=listening_since, speech_seen=speech_seen,
+                    **windows,
                 )
                 if give_up:
                     log.info(
@@ -1846,7 +1857,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 # below: end=True to HA, and the thinking transition, or the
                 # ring stays lit through STT and intent (#370).
                 stalled, stall_why = em_turnclock.ha_vad_stalled_verdict(
-                    now=time.monotonic(), speech_seen=speech_seen,
+                    now=now, speech_seen=speech_seen,
                     ha_vad_started=self._ha_vad_start.is_set(),
                     first_speech_at=first_speech_at,
                     last_speech_at=last_speech_at,
@@ -1862,35 +1873,15 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 # Race the queue-get against _ha_vad_end directly rather than a
                 # flat 1s poll timeout — this notices HA's VAD end within
                 # milliseconds instead of up to 1s late, without a busy loop.
-                get_task = asyncio.ensure_future(device.voice_queue.get())
-                vad_task = asyncio.ensure_future(self._ha_vad_end.wait())
-                try:
-                    done, pending = await asyncio.wait(
-                        [get_task, vad_task],
-                        timeout=1.0,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                finally:
-                    # Belt-and-braces: if this coroutine itself gets cancelled
-                    # while parked in the wait above (e.g. the 20s hard-cap
-                    # asyncio.wait_for in run_esphome_voice_turn firing), the
-                    # CancelledError propagates straight through asyncio.wait()
-                    # without touching get_task/vad_task — they're independent
-                    # tasks, not sub-awaits, so nothing cancels them for us.
-                    # Cancelling both unconditionally here (a no-op if already
-                    # done) prevents that from leaking a Queue.get() waiter and
-                    # an Event.wait() waiter on every turn that hits the cap.
-                    get_task.cancel()
-                    vad_task.cancel()
-
-                if get_task not in done:
+                got, payload = await em_tasks.wait_queue_or_event(
+                    device.voice_queue, self._ha_vad_end, timeout=1.0,
+                )
+                if not got:
                     # Either _ha_vad_end fired (handled at the top of the loop
                     # on the next iteration) or the 1s poll elapsed with nothing
                     # — loop back to the top where cancel_event/_ha_vad_end/
                     # no-speech-timeout are all checked explicitly.
                     continue
-
-                payload = get_task.result()
 
                 # VAD sentinel — a string queue item, never audio bytes. (None
                 # accepted defensively: it was the pre-B5 sentinel encoding.)
@@ -1939,25 +1930,45 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 if gate is None:
                     frames = [payload]
                 else:
-                    prob = await asyncio.get_running_loop().run_in_executor(
-                        None, vad.prob, payload)
+                    prob = await em_speechgate.frame_prob(vad, payload)
                     frames = gate.push(payload, prob)
                     if gate.open and not speech_seen:
-                        speech_seen = True
-                        log.info(f"[{self._log_name}] Speech gate {gate.summary()}, p={prob:.2f}")
+                        _mark_speech()
+                        log.info(f"[{self._log_name}] Speech gate {gate.summary()}, p={prob:.2f} ({vad.scoring} x{vad.gain:.1f})")
+                        em_tasks.spawn(device.beam_lock())
+                    elif (not gate.open and not early_locked
+                          and em_speechgate.rms_is_speech(payload, getattr(device, "noise_floor", 0.0))):
+                        # The stream this loop is scoring can be the quiet one
+                        # a mic restart leaves behind: mic_start without
+                        # lock_mic (continuation turns, the defensive
+                        # restarts, any TTS restart) resets the beam to ch6
+                        # omni, ~14 dB under a locked beam — quiet enough that
+                        # Silero never scores it as speech, so a lock that
+                        # waits for the gate to open never happens while the
+                        # gate waits for loud audio only a lock can give it:
+                        # deadlock, a turn in four no_speech on the Dot 2
+                        # (#1285). Lock on the first frame above the room's
+                        # noise floor — the same 3×-floor discriminator the
+                        # no-speech timeout uses; the device no-ops the lock
+                        # above when the gate later opens on a beam this
+                        # already locked. Must NOT set speech_seen: while the
+                        # gate holds, it owns the no-speech timeout, so a
+                        # stream the gate never opens still ends no_speech.
+                        early_locked = True
+                        log.info(f"[{self._log_name}] Early beam lock (RMS speech while gate held)")
                         em_tasks.spawn(device.beam_lock())
                 for payload in frames:
                     # Every frame, not just until the first hit: the controller's
                     # own endpoint needs to know when speech LAST was, not only
                     # that it once happened.
-                    if _is_speech(payload):
+                    if em_speechgate.rms_is_speech(payload, getattr(device, "noise_floor", 0.0)):
                         now = time.monotonic()
                         last_speech_at = now
                         if first_speech_at is None:
                             first_speech_at = now
 
                     if gate is None and not speech_seen and last_speech_at is not None:
-                        speech_seen = True
+                        _mark_speech()
                         log.debug(
                             f"[{self._log_name}] Speech detected (above noise floor "
                             f"{getattr(device, 'noise_floor', 0.0):.4f}) — no-speech timeout disarmed"
@@ -2019,7 +2030,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
             # — which is why #137 spent nine days on two theories that a
             # single number would have settled.
             if gate is not None and not gate.open:
-                log.info(f"[{self._log_name}] Speech gate {gate.summary()}")
+                log.info(f"[{self._log_name}] Speech gate {gate.summary()} ({vad.scoring} x{vad.gain:.1f})")
             ns_reporter = denoiser if denoiser is not None else ns_reporter
             if ns_reporter is not None:
                 log.info(f"[{self._log_name}] NS: {ns_reporter.zero_report()}")
@@ -2622,6 +2633,7 @@ async def trigger_voice_turn(
     post_turn_play,   # async callable(pcm_chunks) -> decoded byte count
     trigger_label: str = "unknown",  # "wakeword(0.522)" or "button" for trace
     preroll_discard: int = VOICE_PREROLL_DISCARD,
+    follow_up_timeout: int | None = None,
 ) -> bool:
     """
     Entry point for OWW/button-triggered voice turns in esphome mode.
@@ -2678,7 +2690,7 @@ async def trigger_voice_turn(
     # configured, because a model is always configured; what varies is whether
     # it fired. Covers "wakeword(0.522)" and the on-device "wakeword-dev(…)".
     wake_word_phrase = (
-        satellite.oww_model_info.name
+        await asyncio.to_thread(em_oww_metadata.fired_phrase, wake_info, device, satellite.oww_model_info.name)
         if trigger_label.startswith("wakeword") else ""
     )
 
@@ -2689,6 +2701,7 @@ async def trigger_voice_turn(
         post_turn_play=post_turn_play,
         trace=trace,
         wake_word_phrase=wake_word_phrase,
+        follow_up_timeout=follow_up_timeout,
     )
 
     return satellite._continue_conversation

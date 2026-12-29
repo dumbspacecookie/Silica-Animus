@@ -18,9 +18,21 @@ import posixpath as _posixpath
 import time
 from shlex import quote as _sh_quote
 
+import em_shellplane
 import em_state
 
 log = logging.getLogger("echomuse.api")
+
+# Run on the device around the rename of a verified file. md5 reads the page
+# cache, so it proves the bytes arrived, not that they reached flash: a
+# power cut or reboot in the ~30 s before writeback leaves a NEW file at 0
+# bytes. The Dot 3 in #1355 lost libonnxruntime.so this way 59 s after a
+# verified install, and stayed deaf until someone pressed Install by hand.
+# Flush before the rename (data on flash first, so a crash can lose the rename
+# but never leave dest empty) and after it (the rename itself). busybox first,
+# a bare `sync` for the busybox-less branch; it always exits 0, because a
+# failed flush must not fail a transfer that has verified.
+FLUSH = "{ busybox sync 2>/dev/null || sync 2>/dev/null || :; }"
 
 # How long to wait before asking again when the shell plane did not answer:
 # seconds after a register it is often not up yet.
@@ -66,6 +78,13 @@ async def get_ws(live) -> object:
     # that timed out above must not be able to answer yes.
     owners[device_id] = asyncio.current_task()
 
+    # A terminal refuses to open during a transfer; this is the other half.
+    # `shell_open` makes the Echo drop the shell it has, so asking now would
+    # cut off whoever is typing (em_shellplane).
+    if device_id in em_state.shell_dashboard:
+        release_lock(device_id)
+        raise RuntimeError(em_shellplane.TERMINAL_OPEN)
+
     future = loop.create_future()
     em_state.shell_pending[device_id] = future
     # Deliberately do NOT set em_state.shell_dashboard — signals programmatic mode.
@@ -73,13 +92,19 @@ async def get_ws(live) -> object:
     await live.send_control({"type": "shell_open"})
     try:
         ws = await asyncio.wait_for(future, timeout=15.0)
-        sockets[device_id] = ws
-        return ws
     except asyncio.TimeoutError:
         em_state.shell_pending.pop(device_id, None)
         sockets.pop(device_id, None)
         release_lock(device_id)
         raise
+    if ws is None:
+        # Nothing resolves this future with None any more; kept because the
+        # caller's next line is `ws.send`.
+        em_state.shell_pending.pop(device_id, None)
+        release_lock(device_id)
+        raise RuntimeError(f"Shell session for {device_id} ended before it opened")
+    sockets[device_id] = ws
+    return ws
 
 
 def release_lock(device_id: str) -> None:
@@ -420,7 +445,7 @@ async def stream_file(live, data: bytes, dest: str,
 
         # Close heredoc; shell now executes the decode pipeline
         await ws.send(f"{DELIM}\n")
-        log.info(f"[api] Heredoc sent — waiting for TRANSFER_OK")
+        log.info("[api] Heredoc sent — waiting for TRANSFER_OK")
 
         # Wait for confirmation (decode of ~13 MB on ARM takes a few seconds)
         deadline    = time.monotonic() + 120
@@ -457,7 +482,7 @@ async def stream_file(live, data: bytes, dest: str,
             None, lambda: hashlib.md5(data).hexdigest())
         await ws.send(
             f'GOT=$({md5_cmd} {landing} 2>/dev/null); '
-            f'case "$GOT" in {want}*) mv {landing} {dest} && echo VERIFY_OK ;; '
+            f'case "$GOT" in {want}*) {FLUSH}; mv {landing} {dest} && {FLUSH}; echo VERIFY_OK ;; '
             f'*) rm -f {landing}; echo "VERIFY_BAD:$GOT" ;; esac\n'
         )
 

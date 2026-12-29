@@ -135,6 +135,10 @@ Every stage is resumable: `assets` skips completed parts, clip generation
 tops up to the target count, and `build --from-step augment|train` restarts
 mid-pipeline.
 
+`build` (and Retrain in the UI) recomputes the augmented features when the
+clips or the augmentation settings have changed since they were built, and
+reuses them when they have not. `build --overwrite` recomputes them anyway.
+
 ## GPU / CPU
 
 The default image builds **CUDA 12.8 torch 2.7.1**, which supports Blackwell
@@ -310,6 +314,28 @@ plain names). Note openwakeword keys its prediction dict by the filename
 *stem*, not the path — the controller maps path → stem everywhere it reads
 scores (`em_oww_models.prediction_key`), so keep filenames unique.
 
+## Using a model with other assistants (TFLite)
+
+Every build also writes `<name>.tflite` and `<name>.json` beside the `.onnx`
+in `data/models/`, for assistants that load openWakeWord models as TFLite,
+such as Linux Voice Assistant (the Home Assistant Assist Satellite app). In
+the web UI they're on the model's **Use** page under **Other assistants**.
+Put both files together in that assistant's custom openWakeWord folder.
+EchoMuse itself only uses the `.onnx`.
+
+- Only openWakeWord reads these. microWakeWord (Home Assistant Voice PE and
+  other ESPHome devices) needs a different kind of model with its own
+  training.
+- The `.json` is Linux Voice Assistant's model description: the wake word,
+  the `.tflite` file name, the language, and, when the training config sets
+  `recommended_threshold`, `openWakeWord.probability_cutoff` (otherwise the
+  app's own default of 0.7 applies).
+- Each copy is scored against the `.onnx` before it's written, and refused
+  if any score differs by more than 0.0001. If the copy fails, the build
+  still succeeds and the log says why.
+- For a model built before this existed: `python forge.py tflite <name>`
+  (in the container: `docker compose run --rm forge tflite <name>`).
+
 ## Model metadata
 
 New ONNX exports carry `wake_word` (the first `target_phrase`), the complete
@@ -332,9 +358,16 @@ also falls back, with a warning. Publication preserves other ONNX metadata and
 uses an atomic replacement, so a failed stamp cannot replace a finished model.
 The exported file's hash changes, causing normal model asset synchronization.
 
-This exporter publishes ONNX only. Converting it separately to TFLite does not
-preserve these ONNX fields; metadata must be carried by that converter if a
-future consumer needs it.
+Each export also carries `echomuse.wakeend.v1`: up to 32 of the build's own
+generated takes of the phrase, which an Echo uses to find where the wake word
+ended, so the command after it reaches speech to text whole (#1173). Your own
+recordings (`real_*`) are never used for this. A build that cannot make them
+logs a warning and publishes without; that Echo starts each command at a fixed
+260 ms before the detection instead.
+
+The `.tflite` copy carries none of these fields. What Linux Voice Assistant
+needs from them (the wake word, the language and the cutoff) is written to its
+`.json` instead.
 
 The real export/read/inference regression runs in the separate CI job:
 `python -m pytest oww_forge/tests/` (pytest, numpy, pyyaml, onnx and onnxruntime).
@@ -348,7 +381,9 @@ oww_forge/
   Dockerfile           pinned training environment (openWakeWord + piper + deps)
   docker-compose.yml   forge-ui (web) + forge/forge-cpu (CLI) services
   forge.py             CLI: assets | new | voices | piper-voices | google-tts |
-                            build | test | ui
+                            build | test | tflite | ui
+  tflite_export.py     the .tflite + .json copy, run in the image's own
+                       TensorFlow venv (/opt/tflite)
   forge_web.py         aiohttp web UI (port 8769) — thin layer over forge.py
   static/index.html    the web frontend (single file, no build step)
   google_tts.py        Google Cloud TTS positive-sample generator
@@ -356,10 +391,13 @@ oww_forge/
   forge_negatives.py   keeps your target phrases out of the adversarial negatives
   forge_progress.py    per-stage build progress for the web UI
   model_metadata.py    stamps the wake word's name and language into the .onnx
+  wakeend_templates.py the wake-end templates stamped beside them
   patch_oww_*.py       apply the two forge_* modules to the pinned openWakeWord
+  patch_xpu.py         points upstream's CUDA-only device code at Intel's XPU
   piper_voices.py      Piper ONNX voices — accents/languages, and the phrase
                        preview; catalogue fetched, never hardcoded
   docker-compose.deploy.yml   pulls the published image instead of building
-  config.template.yml  per-wake-word training config template
+  training.template.yml  per-wake-word training config template
+  tests/               the forge's own suite, run in its own CI job
   data/                (gitignored) assets, per-word workdirs, finished models
 ```

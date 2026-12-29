@@ -21,6 +21,7 @@ import em_esphome as esphome
 import em_events
 import em_health
 import em_listen
+import em_reconcile
 import em_shadow
 import em_volume
 import em_wake_claim
@@ -401,15 +402,32 @@ async def on_playback_stats(device: em_device.Device, msg: dict) -> None:
         )
 
 
+async def on_playback_started(device: em_device.Device, msg: dict) -> None:
+    """Device reports that a voice stream began playing (#203).
+
+    The device's ALSA write beginning is the only witness. Resolves the oldest
+    outstanding per-playback start waiter, so the meter ring is raised from the
+    device rather than from the first period sent, which leads the speaker by
+    the prime window.
+    """
+    device.playback_start.signal()
+
+
 async def on_oww_shadow_cross(device: em_device.Device, msg: dict) -> None:
     device_id = device.device_id
     # On-device scoring reached the wake threshold. Recorded
     # for comparison ONLY — nothing here starts a turn, and
     # that is the entire point of shadow mode.
     device.shadow.record_cross(msg.get("score"), msg.get("ageMs"))
-    _consider_on_device_wake_sample(
-        device, msg, device.shadow.threshold
-    )
+    # The Echo also reports a crossing here while muted or with its wake word
+    # off. The capture buffer then holds an earlier turn, not this wake, and
+    # neither state is one to record in. Nor is private listening, for the
+    # reason on_oww_wake gives.
+    if (device.listen_view.streams and not device.muted
+            and device.wake_word_enabled):
+        _consider_on_device_wake_sample(
+            device, msg, device.shadow.threshold
+        )
     log.info(
         f"[{device_id}] on-device wake crossing: "
         f"score={msg.get('score')} age={msg.get('ageMs')}ms "
@@ -448,6 +466,7 @@ async def on_oww_wake(device: em_device.Device, msg: dict) -> None:
         if ev is None:
             log.warning(f"[{device_id}] malformed oww_wake dropped: {msg!r}")
         else:
+            device.wake_clips.note_wake(msg, device.oww_model, time.time())
             try:
                 device.listen_wakes.put_nowait(ev)
                 _heard, _how = em_wake_claim.wake_dating(device, ev)
@@ -474,7 +493,8 @@ async def on_oww_wake(device: em_device.Device, msg: dict) -> None:
             f"{device.oww_on_device!r}, not 'on'"
         )
     elif device.pending_wake.offer(
-        msg.get("score"), msg.get("threshold"), msg.get("ageMs")
+        msg.get("score"), msg.get("threshold"), msg.get("ageMs"),
+        model=msg.get("model"),
     ):
         log.info(
             f"[{device_id}] on-device wake: "
@@ -495,6 +515,7 @@ async def on_listen_state(device: em_device.Device, msg: dict) -> None:
     before = device.listen_view
     device.listen_reported = str(msg.get("state") or "") or None
     device.listen_reason   = str(msg.get("reason") or "")
+    device.listen_clips    = msg.get("wakeClips") is True
     after = device.listen_view
     if after.private and not before.private:
         # Wake the stream listener off its 10s frame wait
@@ -507,10 +528,12 @@ async def on_listen_state(device: em_device.Device, msg: dict) -> None:
             f"[{device_id}] listening: {after.state}"
             f"{' (streams continuously)' if after.streams else ''}"
             f"{f' — {after.reason}' if after.reason else ''}"
+            f"{', and sends the audio before each wake' if after.clips else ''}"
         )
         if after.state == em_listen.STATE_DEGRADED:
             em_dbwriter.submit(db.log_device, device_id, "warning", "device",
                           f"Wake word unavailable, button only: {after.reason}")
+            em_reconcile.on_degraded(device_id, device, after.reason)
     # #776: a wake word stored OFF, on firmware that
     # cannot stop at the crossing, opens a session on every
     # wake that the controller then closes — while Home

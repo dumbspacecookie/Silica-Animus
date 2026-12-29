@@ -11,8 +11,10 @@ predicts.
 """
 
 import inspect
+import itertools
 import json
 import re
+import time
 from pathlib import Path
 
 import em_support as S
@@ -45,7 +47,7 @@ ACCOUNTS = {SECRETS["username"]: "admin", "wil": "admin", "sam": "readonly"}
 
 def _bundle():
     device = Row({
-        "device_id": "G090LF9920230NJG",
+        "device_id": "G090LF4D5E6F7A8B",
         "label": SECRETS["label"],
         "approved": 1,
         "firmware_ver": "v2.9.13",
@@ -54,12 +56,12 @@ def _bundle():
         "esphome_noise_psk": SECRETS["psk"],
     })
     turn = Row({
-        "id": 1, "device_id": "G090LF9920230NJG", "outcome": "ok",
+        "id": 1, "device_id": "G090LF4D5E6F7A8B", "outcome": "ok",
         "wake_score": 0.98, "total_ms": 1200,
         "stt_text": SECRETS["speech"],
     })
     metric = Row({
-        "device_id": "G090LF9920230NJG", "hour_ts": 0, "rtt_samples": 100,
+        "device_id": "G090LF4D5E6F7A8B", "hour_ts": 0, "rtt_samples": 100,
         "rtt_excursions": 20, "wifi_bssid_last": SECRETS["bssid"],
         "wifi_ssid": SECRETS["ssid"],
     })
@@ -71,9 +73,9 @@ def _bundle():
         turns=[turn],
         metrics=[metric],
         counters=[],
-        device_configs={"G090LF9920230NJG": {"owwModel": "hey_mycroft_v0.1",
+        device_configs={"G090LF4D5E6F7A8B": {"owwModel": "hey_mycroft_v0.1",
                                              "some_token": SECRETS["token"]}},
-        live_state={"G090LF9920230NJG": {
+        live_state={"G090LF4D5E6F7A8B": {
             "connected": True,
             "capabilities": ["mic", "ambient_light"],
             # A whole stats dict — the path that actually leaked in a REAL
@@ -97,7 +99,7 @@ def _bundle():
             # quote and URL rules both miss them. Found by auditing a real
             # bundle against the live database — the synthetic fixture had
             # no such line, which is exactly why it passed.
-            f"Device connected: G090LF9920230NJG v=v2.9.13 at {SECRETS['ip']} caps=[mic]",
+            f"Device connected: G090LF4D5E6F7A8B v=v2.9.13 at {SECRETS['ip']} caps=[mic]",
             f"associated bssid {SECRETS['bssid']} freq 5805",
             f"Shell session opened by {SECRETS['username']}",
             "Shell session closed by wil",
@@ -153,7 +155,7 @@ def test_the_useful_diagnostics_survive():
     """
     b = _bundle()
     d = b["devices"][0]
-    assert d["device_id"] == "G090LF9920230NJG", "serials correlate everything"
+    assert d["device_id"] == "G090LF4D5E6F7A8B", "serials correlate everything"
     assert d["firmware_ver"] == "v2.9.13"
     assert d["live"]["capabilities"] == ["mic", "ambient_light"], \
         "capabilities decide which HA entities exist — the #62 question"
@@ -581,7 +583,7 @@ def test_the_ring_ignores_the_dashboards_own_http_chatter():
 _RAW_PROPS = """
 [ro.product.model]: [AEOBC]
 [ro.build.version.incremental]: [272.6.8.0_user_680767620]
-[ro.serialno]: [G090LF9920670SPJ]
+[ro.serialno]: [G090LF6F7A8B9C0D]
 [persist.sys.usb.config]: [mtp,adb]
 [net.hostname]: [SamsPhone-Bedroom]
 [wifi.interface]: [wlan0]
@@ -664,7 +666,7 @@ def test_props_are_allowlisted_not_filtered():
     d = _diag(probes={"props": _RAW_PROPS})
     props = d["probes"]["props"]
     assert props["ro.build.version.incremental"] == "272.6.8.0_user_680767620"
-    assert props["ro.serialno"] == "G090LF9920670SPJ"
+    assert props["ro.serialno"] == "G090LF6F7A8B9C0D"
     assert "net.hostname" not in props
     assert "dhcp.wlan0.ipaddress" not in props
 
@@ -674,7 +676,7 @@ def test_serials_are_kept():
     Same call as the support bundle: nothing correlates without them, and
     they identify the reporter's own hardware to them.
     """
-    assert "G090LF9920670SPJ" in json.dumps(_diag(probes={"props": _RAW_PROPS}))
+    assert "G090LF6F7A8B9C0D" in json.dumps(_diag(probes={"props": _RAW_PROPS}))
 
 
 def test_an_unlisted_probe_is_dropped_whole():
@@ -797,6 +799,109 @@ def test_the_error_and_transcript_are_scrubbed_not_trusted():
     assert "10.99.1.188" not in blob
 
 
+def test_the_wifi_name_leaves_every_line_the_wizard_prints_it_in():
+    """
+    The emOS flow prints the name bare, as `Joining X…` and `ssid=X`, so the
+    quote rule missed both and the file named the reporter's network. Names
+    with quotes in them end a quoted string early, so they go by value.
+    """
+    psk = "0123456789abcdef" * 4
+    for name in ("Harbour-Media", "Bob's WiFi", 'The "Good" One', "Sams Room 2.4"):
+        hexed = name.encode().hex()
+        blob = json.dumps(_diag(
+            error=(f'The device did not join "{name}" within 30s, and the network '
+                   f"has been removed.\n\tssid={hexed}\n\tpsk={psk}\n\tscan_ssid=1"),
+            transcript=[f"Joining {name}…",
+                        f"  wpa_state=COMPLETED ssid={name}",
+                        f"The Echo's radio saw \"{name}\" on 5 GHz",
+                        f"  ssid={hexed}"],
+            selected_ssid=name,
+        ), ensure_ascii=False)
+        for secret in (name, name.replace('"', '\\"'), hexed, psk,
+                       "Bob", "Good", "Harbour", "Sams"):
+            assert secret not in blob, f"{secret!r} reached the diagnostics file"
+        assert "wpa_state=COMPLETED" in blob, "the diagnosis went with the name"
+        assert "scan_ssid=1" in blob
+        assert "within 30s" in blob
+
+
+def test_a_network_the_echo_already_knew_is_removed_too():
+    """It joined a saved network, not the one chosen, so only the log names it."""
+    blob = json.dumps(_diag(
+        error="The device associated to \"Bob's WiFi\" rather than \"Harbour-Media\"",
+        transcript=["  wpa_state=COMPLETED ssid=Bob's WiFi"],
+        selected_ssid="Harbour-Media"))
+    assert "Bob" not in blob and "WiFi" not in blob and "Harbour" not in blob
+
+
+def test_a_name_that_is_not_valid_text_still_makes_a_file():
+    d = _diag(transcript=["Joining Caf\udce9 Net…"], selected_ssid="Caf\udce9 Net")
+    assert d["transcript"] == ["Joining <network>…"]
+
+
+def test_a_very_short_network_name_does_not_shred_the_log():
+    d = _diag(transcript=["Joining a…", "a stage at a time"], selected_ssid="a")
+    assert d["transcript"] == ["Joining <network>…", "a stage at a time"]
+
+
+def test_the_controller_address_stays_out_of_a_bundle():
+    """
+    `controllerEndpoints` went out whole, for the fleet and for each Echo, in
+    a file that says it holds no network identifiers. An Echo also logs the
+    host it dials, bare.
+    """
+    eps = [{"host": "muse.samshouse.example", "port": 8767, "tls_port": 8770},
+           {"host": "10.99.1.81", "port": 8767, "tls_port": 8770},
+           {"host": "2001:db8::81", "port": 8767, "tls_port": 8770}]
+    bundle = S.build(
+        controller_version="v", devices=[Row({"device_id": "G090LF4D5E6F7A8B"})],
+        fleet_config={"controllerEndpoints": eps}, schema_version=1, turns=[],
+        metrics=[], counters=[],
+        device_configs={"G090LF4D5E6F7A8B": {"controllerEndpoints": eps}},
+        live_state={}, controller_log=["Endpoint muse.samshouse.example saved"],
+        device_log=["[control] Static endpoint 1/3 (attempt 1/3): muse.samshouse.example:8767",
+                    "[control] Static endpoint 3/3 (attempt 1/3): [2001:db8::81]:8767"])
+    blob = json.dumps(bundle)
+    for secret in ("samshouse", "10.99.1.81", "2001:db8"):
+        assert secret not in blob, f"{secret!r} reached the bundle"
+    kept = bundle["fleet_config"]["controllerEndpoints"]
+    assert [e["host"] for e in kept] == ["<host>", "<ip>", "<ip>"]
+    assert kept[0]["port"] == 8767, "the ports are the diagnosis"
+    assert bundle["device_log_tail"][0].endswith("(attempt 1/3): <host>:8767")
+
+
+def test_a_name_is_cut_on_every_line_of_an_entry():
+    """One log entry can hold several lines, as an exception's does."""
+    psk = "ab" * 32
+    out = S.sanitise_log([f"Traceback\nssid=Harbour-Media\npsk={psk}\nValueError"])
+    assert out == ["Traceback\nssid=<network>\npsk=<redacted>\nValueError"]
+
+
+def test_quoted_strings_go_exactly_as_the_old_pattern_took_them():
+    """The scan replaced a quadratic regex. Same answer, on every short mix."""
+    old = re.compile(r"'(?:[^'\\]|\\.)*'" r'|"(?:[^"\\]|\\.)*"'
+                     r"|'[^']*'" r'|"[^"]*"')
+    for n in range(7):
+        for chars in itertools.product("'\"\\a\n", repeat=n):
+            ln = "".join(chars)
+            assert S._redact_quoted(ln) == old.sub("<redacted>", ln), repr(ln)
+
+
+def test_a_long_unclosed_string_is_scanned_once():
+    ln = "'" + "\\'" * 200_000
+    t0 = time.monotonic()
+    S.sanitise_log([ln])
+    assert time.monotonic() - t0 < 10, "quadratic: the old pattern took minutes"
+
+
+def test_ipv6_goes_and_clock_times_stay():
+    out = S.sanitise_log(["10:00:01 [INFO] peer fe80::1ff:fe23:4567:890a%wlan0 joined",
+                          "from 2001:db8:0:1:2:3:4:5 at 23:59:59",
+                          "std::string em_x::y 1:2:3"])
+    assert out == ["10:00:01 [INFO] peer <ip> joined", "from <ip> at 23:59:59",
+                   "std::string em_x::y 1:2:3"]
+
+
 def test_no_transcripts_parameter_exists():
     """
     Same rule the support bundle has: speech must not become an opt-in,
@@ -864,11 +969,11 @@ def test_devices_carry_their_userspace_and_kernel():
     #566's bundle could not say which kernel the device booted. A device that
     never reported them (old firmware) simply has no such key."""
     reported = Row({
-        "device_id": "G090LF9920230NJG", "approved": 1,
+        "device_id": "G090LF4D5E6F7A8B", "approved": 1,
         "base_os": "emos", "kernel_arch": "armv7l",
         "kernel_release": "3.18.19-gecb8cb46060-dirty",
     })
-    old = Row({"device_id": "G090LF9920110EFF", "approved": 1})
+    old = Row({"device_id": "G090LF7A8B9C0D1E", "approved": 1})
     bundle = S.build(
         controller_version="v2.24.1", devices=[reported, old],
         fleet_config={}, schema_version=26, turns=[], metrics=[], counters=[],
